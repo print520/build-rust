@@ -1,15 +1,12 @@
-name: Build
-run-name: Build ${{ inputs.request }}
+name: 自动编译（请从私库一键构建提交）
+run-name: Build ${{ github.run_number }}
 on:
   workflow_dispatch:
     inputs:
       request:
+        description: 由私库自动填写，请勿粘贴应用配置
         required: true
         type: string
-      host:
-        required: true
-        type: choice
-        options: [ubuntu-latest, ubuntu-22.04, windows-2022, macos-26]
 permissions: {}
 jobs:
   compile:
@@ -17,8 +14,8 @@ jobs:
       github.repository == 'print520/build-rust' && github.ref == 'refs/heads/main' &&
       github.actor == 'print520' && github.triggering_actor == 'print520' &&
       github.run_attempt == 1 &&
-      contains(fromJSON('["ubuntu-latest","ubuntu-22.04","windows-2022","macos-26"]'), inputs.host)
-    runs-on: ${{ inputs.host }}
+      contains(fromJSON('["ubuntu-latest","ubuntu-22.04","windows-2022","windows-11-arm","macos-26"]'), fromJSON(inputs.request).host)
+    runs-on: ${{ fromJSON(inputs.request).host }}
     timeout-minutes: 210
     steps:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -27,8 +24,8 @@ jobs:
       - name: Prepare
         shell: bash
         env:
-          REQUEST: ${{ inputs.request }}
-          JOB_DATA: ${{ secrets[format('TASK_{0}', inputs.request)] }}
+          REQUEST: ${{ fromJSON(inputs.request).id }}
+          JOB_DATA: ${{ secrets[format('TASK_{0}', fromJSON(inputs.request).id)] }}
           SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
         run: |
           set -euo pipefail
