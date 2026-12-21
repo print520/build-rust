@@ -4,6 +4,7 @@ on:
   repository_dispatch:
     types: [netbuild]
 permissions:
+  contents: read
   actions: read
 jobs:
   compile:
@@ -14,7 +15,15 @@ jobs:
       contains(fromJSON('["ubuntu-latest","ubuntu-22.04","windows-2022","windows-11-arm","macos-26"]'), github.event.client_payload.host)
     runs-on: ${{ github.event.client_payload.host }}
     timeout-minutes: 210
+    env:
+      FLUTTER_VERSION: '3.50.3'
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
     steps:
+      - name: Checkout build definitions
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: .pipeline
+          persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
@@ -30,47 +39,65 @@ jobs:
           [[ "$REQUEST" =~ ^[0-9a-fA-F]{32}$ ]] || exit 1
           : "${JOB_DATA:?Missing task data}"
           : "${SOURCE_TOKEN:?Missing source authorization}"
-          python - <<'PY'
-          import base64, json, os, pathlib, re, subprocess
-          token = os.environ.pop('SOURCE_TOKEN')
-          data = base64.b64decode(os.environ.pop('JOB_DATA'), validate=True)
-          job = json.loads(data)
-          assert job['request'] == os.environ['REQUEST']
-          assert re.fullmatch('[0-9a-f]{40}', job['sha'])
-          assert job['repo'] == 'print520/NetAPP'
-          release = job['job'] == 'release'
-          if release:
-              with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-                  print('release=true', file=output)
-                  print('sign=' + str(job['platform'] == 'android').lower(), file=output)
-          def git(*args, auth=False):
-              env = os.environ.copy()
-              if auth:
-                  header = base64.b64encode(('x-access-token:' + token).encode()).decode()
-                  env.update(GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='http.https://github.com/.extraheader',
-                             GIT_CONFIG_VALUE_0='AUTHORIZATION: basic ' + header)
-              if subprocess.call(['git', *args], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL):
-                  raise SystemExit('Source preparation failed: ' + args[0])
-          git('init', '.')
-          git('config', 'core.longpaths', 'true')
-          git('remote', 'add', 'origin', 'https://github.com/' + job['repo'] + '.git')
-          if release:
-              git('fetch', '--no-tags', '--depth=128', 'origin', 'refs/heads/rustcord', auth=True)
-              git('merge-base', '--is-ancestor', job['sha'], 'FETCH_HEAD')
-          else:
-              git('fetch', '--no-tags', '--depth=1', 'origin', job['sha'], auth=True)
-          git('checkout', '--detach', job['sha'])
-          if not release:
-              git('-c', 'url.https://github.com/.insteadOf=git@github.com:', 'submodule', 'update', '--init', '--recursive', '--depth=1')
-          path = pathlib.Path(os.environ['RUNNER_TEMP']) / 'task.json'
-          path.write_bytes(data)
-          path.chmod(0o600)
-          PY
-          unset JOB_DATA SOURCE_TOKEN
-          python -m pip install --quiet --disable-pip-version-check PyYAML==6.0.3
-          if ! grep -q '^release=true' "$GITHUB_OUTPUT"; then python scripts/runner/worker.py prepare; fi
-      - uses: ./.worker
+          umask 077
+          task="$RUNNER_TEMP/task.json"
+          printf '%s' "$JOB_DATA" | base64 -d > "$task"
+          unset JOB_DATA
+          jq -e --arg id "$REQUEST" '.request == $id and .repo == "print520/NetAPP"' < "$task" > /dev/null
+          sha=$(jq -er '.sha' < "$task" | tr -d '\r')
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          auth=$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 | tr -d '\r\n')
+          unset SOURCE_TOKEN
+          exec >"$RUNNER_TEMP/checkout.log" 2>&1
+          git init -q .
+          git config core.longpaths true
+          git remote add origin https://github.com/print520/NetAPP.git
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            git fetch --quiet --no-tags --depth=128 origin refs/heads/rustcord
+          unset auth
+          git merge-base --is-ancestor "$sha" FETCH_HEAD
+          if git cat-file -e "$sha:.pipeline" 2>/dev/null; then exit 1; fi
+          git checkout --quiet --detach "$sha"
+          if jq -e '.job == "release"' < "$task" > /dev/null; then
+            echo 'release=true' >> "$GITHUB_OUTPUT"
+            if jq -e '.platform == "android"' < "$task" > /dev/null; then
+              echo 'sign=true' >> "$GITHUB_OUTPUT"
+            fi
+          else
+            git -c url.https://github.com/.insteadOf=git@github.com: submodule update --init --recursive --depth=1 > "$RUNNER_TEMP/submodule.log" 2>&1
+          fi
+      - name: Validate build inputs
+        id: task
         if: steps.prepare.outputs.release != 'true'
+        shell: bash
+        run: bash .pipeline/inputs.sh
+      - name: Verify checkout
+        if: steps.task.outputs.job == 'probe'
+        shell: bash
+        run: mkdir -p dist && git rev-parse HEAD > dist/probe
+      - uses: ./.pipeline/actions/android-tests
+        if: steps.task.outputs.job == 'android-tests'
+      - uses: ./.pipeline/actions/build-android
+        if: steps.task.outputs.job == 'build-android'
+      - uses: ./.pipeline/actions/build-linux
+        if: steps.task.outputs.job == 'build-linux'
+      - uses: ./.pipeline/actions/build-windows
+        if: steps.task.outputs.job == 'build-windows'
+        env:
+          LLVM_MINGW_VERSION: '20261104'
+          LLVM_MINGW_SHA256: 7d7f8387a8706639b0b47a629d6e23f8b3ef9acce67e9832b8cd4c5bb2816eab
+      - uses: ./.pipeline/actions/build-macos
+        if: steps.task.outputs.job == 'build-macos'
+      - uses: ./.pipeline/actions/build-ios
+        if: steps.task.outputs.job == 'build-ios'
+        env:
+          PLATFORM: ios
+          APP_ID: ${{ env.NB_APP_ID }}
+          DISPLAY_NAME: ${{ env.NB_DISPLAY_NAME }}
+          ICON_URL: ${{ env.NB_ICON_URL }}
+          VERSION: ${{ env.NB_VERSION }}
+          BUILD_NUMBER: ${{ github.run_number }}
       - name: Release
         if: steps.prepare.outputs.release == 'true'
         shell: bash
@@ -80,11 +107,11 @@ jobs:
           KEY_ALIAS: ${{ steps.prepare.outputs.sign == 'true' && secrets.KEY_ALIAS || '' }}
           STORE_PASSWORD: ${{ steps.prepare.outputs.sign == 'true' && secrets.STORE_PASSWORD || '' }}
           KEY_PASSWORD: ${{ steps.prepare.outputs.sign == 'true' && secrets.KEY_PASSWORD || '' }}
-        run: python scripts/runner/release.py > "$RUNNER_TEMP/step.log" 2>&1
+        run: python .pipeline/artifacts.py release > "$RUNNER_TEMP/step.log" 2>&1
       - name: Package
         if: steps.prepare.outputs.release != 'true'
         shell: bash
-        run: python scripts/runner/worker.py finish
+        run: python .pipeline/artifacts.py package
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: result
@@ -96,4 +123,4 @@ jobs:
         if: always()
         shell: bash
         run: |
-          rm -f "$RUNNER_TEMP"/{task.json,build-event.json,result.bin,commands.json,patterns.json,build.zip,build.env,command.sh,command.ps1,step.log,tool.log}
+          rm -f "$RUNNER_TEMP"/{task.json,build-event.json,result.bin,build.zip,step.log,checkout.log,submodule.log}

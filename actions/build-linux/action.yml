@@ -1,0 +1,411 @@
+name: build-linux
+description: Build pipeline for build-linux
+runs:
+  using: composite
+  steps:
+    - name: 校验打包平台输入边界
+      env:
+        PLATFORM: linux
+        PLATFORM_TASK_ID: ${{ env.NB_PLATFORM_TASK_ID }}
+        APP_ID: ${{ env.NB_APP_ID }}
+        DISPLAY_NAME: ${{ env.NB_DISPLAY_NAME }}
+        VERSION: ${{ env.NB_VERSION }}
+        CORE_NAME: ${{ env.NB_CORE_NAME }}
+        IDENTIFIER: ${{ env.NB_IDENTIFIER }}
+        ICON_URL: ${{ env.NB_ICON_URL }}
+      run: |
+        exec >"$RUNNER_TEMP/step.log" 2>&1
+        python3 scripts/validate_platform_build.py
+      shell: bash
+    - name: 校验构建输入
+      env:
+        PLATFORM: linux
+        APP_ID: ${{ env.NB_APP_ID }}
+        DISPLAY_NAME: ${{ env.NB_DISPLAY_NAME }}
+        CORE_NAME: ${{ env.NB_CORE_NAME }}
+        VERSION: ${{ env.NB_VERSION }}
+      run: |
+        exec >"$RUNNER_TEMP/step.log" 2>&1
+        bash scripts/validate_build_inputs.sh
+      shell: bash
+    - name: 获取应用图标
+      env:
+        ICON_URL: ${{ env.NB_ICON_URL }}
+      run: |
+        exec >"$RUNNER_TEMP/step.log" 2>&1
+        bash scripts/fetch_icon.sh temp_icons/app_icon.png
+      shell: bash
+    - name: 修改Linux包配置（支持中文显示名称）
+      run: |
+        exec >"$RUNNER_TEMP/step.log" 2>&1
+        DISPLAY_NAME="${NB_DISPLAY_NAME}"
+        DISPLAY_NAME_YAML="$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1], ensure_ascii=False))' "$DISPLAY_NAME")"
+        APP_ID="${NB_APP_ID}"
+        CORE_NAME="${NB_CORE_NAME}"
+        if [[ "$CORE_NAME" == *"Core" ]]; then
+          APP_NAME="${CORE_NAME%Core}"
+        else
+          APP_NAME="$CORE_NAME"
+        fi
+        DEB_PACKAGE_NAME="$(printf '%s' "$APP_NAME" | tr 'A-Z_' 'a-z-')"
+
+        echo "=========================================="
+        echo "  配置Linux软件包"
+        echo "=========================================="
+        echo "内部标识符(app_id 后缀): $APP_ID → APPLICATION_ID: com.$APP_ID"
+        echo "显示名称(支持中文): $DISPLAY_NAME"
+        echo ""
+
+        APPIMAGE_CONFIG="linux/packaging/appimage/make_config.yaml"
+        if [ -f "$APPIMAGE_CONFIG" ]; then
+          sed -i "s/display_name: .*/display_name: $DISPLAY_NAME_YAML/" $APPIMAGE_CONFIG
+          sed -i "s/generic_name: .*/generic_name: $DISPLAY_NAME_YAML/" $APPIMAGE_CONFIG
+          sed -i "s/- FlClash/- $DISPLAY_NAME_YAML/" $APPIMAGE_CONFIG
+          echo "✅ 已更新AppImage配置"
+          echo "   显示名称: $DISPLAY_NAME"
+        fi
+
+        DEB_CONFIG="linux/packaging/deb/make_config.yaml"
+        if [ -f "$DEB_CONFIG" ]; then
+          sed -i "s/display_name: .*/display_name: $DISPLAY_NAME_YAML/" $DEB_CONFIG
+          sed -i "s/package_name: .*/package_name: '$DEB_PACKAGE_NAME'/" $DEB_CONFIG
+          sed -i "s/generic_name: .*/generic_name: $DISPLAY_NAME_YAML/" $DEB_CONFIG
+          echo "✅ 已更新DEB包配置"
+          echo "   包名(package_name): $DEB_PACKAGE_NAME"
+          echo "   显示名称(display_name): $DISPLAY_NAME"
+        fi
+
+        RPM_CONFIG="linux/packaging/rpm/make_config.yaml"
+        if [ -f "$RPM_CONFIG" ]; then
+          sed -i "s/display_name: .*/display_name: $DISPLAY_NAME_YAML/" $RPM_CONFIG
+          sed -i "s/generic_name: .*/generic_name: $DISPLAY_NAME_YAML/" $RPM_CONFIG
+          echo "✅ 已更新RPM包配置"
+          echo "   显示名称: $DISPLAY_NAME"
+        fi
+
+        # 更新CMakeLists.txt（二进制文件名必须是ASCII）
+        CMAKE_FILE="linux/CMakeLists.txt"
+        if [ -f "$CMAKE_FILE" ]; then
+          sed -i "s/set(BINARY_NAME \"FlClash\")/set(BINARY_NAME \"$APP_NAME\")/" $CMAKE_FILE
+          sed -i "s/set(APPLICATION_ID \"com\.follow\.clash\")/set(APPLICATION_ID \"com.$APP_ID\")/" $CMAKE_FILE
+          echo "✅ 已更新CMakeLists.txt"
+          echo "   项目名: $APP_NAME"
+          echo "   二进制名: $APP_NAME"
+          echo "   应用ID: com.$APP_ID"
+        fi
+
+        # KDE 任务栏图标：StartupWMClass 须与 APPLICATION_ID 一致（FlClash#2062）
+        for cfg in linux/packaging/deb/make_config.yaml linux/packaging/rpm/make_config.yaml linux/packaging/appimage/make_config.yaml; do
+          if [ -f "$cfg" ]; then
+            sed -i "s|startup_wm_class: .*|startup_wm_class: com.$APP_ID|" "$cfg"
+            echo "✅ 已更新 $cfg startup_wm_class: com.$APP_ID"
+          fi
+        done
+
+        BUILD_NUMBER=$(date +%Y%m%d%H)
+        VERSION="${NB_VERSION}"
+        sed -i -E "s/version: [0-9]+\.[0-9]+\.[0-9]+(\+[0-9]+)?/version: $VERSION+$BUILD_NUMBER/" pubspec.yaml
+
+        echo ""
+        echo "✅ 版本号已更新为: $VERSION+$BUILD_NUMBER"
+        grep "version:" pubspec.yaml
+
+        echo ""
+        echo "=========================================="
+        echo "  Linux软件包配置完成"
+        echo "  - 包名 APPLICATION_ID: com.$APP_ID"
+        echo "  - 二进制名/package_name: $APP_NAME (来自 core_name)"
+        echo "  - 用户看到的名称: $DISPLAY_NAME (支持中文)"
+        echo "=========================================="
+      shell: bash
+    - name: 替换应用图标
+      run: |
+        exec >"$RUNNER_TEMP/step.log" 2>&1
+        python -m pip install --disable-pip-version-check --only-binary=:all: 'Pillow>=10,<13'
+
+        python scripts/generate_desktop_icons.py \
+          --platform linux \
+          --icon temp_icons/app_icon.png \
+          --project-root .
+
+        echo "已使用 Python 替换 Linux 应用图标"
+        echo "已生成并校验 tray/unix 托盘状态图标及高清资源"
+        echo "图标文件列表:"
+        ls -lh assets/images/icon.png assets/images/tray/unix/status_*.png
+      shell: bash
+    - name: 设置应用和登录页显示名称
+      env:
+        DISPLAY_NAME: ${{ env.NB_DISPLAY_NAME }}
+      run: |
+        exec >"$RUNNER_TEMP/step.log" 2>&1
+        bash scripts/replace_auth_brand_name.sh "$DISPLAY_NAME"
+      shell: bash
+    - name: 设置 Rust 环境（rust_api）
+      run: |
+        exec >"$RUNNER_TEMP/step.log" 2>&1
+        if command -v rustc >/dev/null 2>&1; then
+          rustc --version
+          cargo --version
+        else
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+        fi
+      shell: bash
+    - name: 设置 Concord 工具链
+      uses: ./.pipeline/actions/setup-concord
+      with:
+        rust-targets: x86_64-unknown-linux-gnu
+    - name: 设置 Flutter 环境
+      uses: subosito/flutter-action@v2
+      with:
+        channel: stable
+        flutter-version: ${{ env.FLUTTER_VERSION }}
+        cache: false
+    - name: 修改常量和标识符
+      run: |
+        exec >"$RUNNER_TEMP/step.log" 2>&1
+        CORE_NAME="${NB_CORE_NAME}"
+        DISPLAY_NAME="${NB_DISPLAY_NAME}"
+        if [[ "$CORE_NAME" == *"Core" ]]; then
+          APP_NAME="${CORE_NAME%Core}"
+        else
+          APP_NAME="$CORE_NAME"
+        fi
+        CONSTANT_FILE="lib/common/constant.dart"
+
+        if [ -f "$CONSTANT_FILE" ]; then
+          echo "修改 constant.dart 中的应用标识符..."
+
+          cp "$CONSTANT_FILE" "${CONSTANT_FILE}.backup"
+
+          # appName 必须是 ASCII：它是 TUN 网卡名默认值（clash_config.dart Tun.device），
+          # Linux 网卡名限 15 字节且不能含空格，中文显示名会让 TUN 起不来。
+          sed -i "s|const appName = '[^']*';|const appName = '$APP_NAME';|g" "$CONSTANT_FILE"
+          sed -i "s|const appHelperService = 'FlClashHelperService';|const appHelperService = '${APP_NAME}HelperService';|g" "$CONSTANT_FILE"
+
+          # Unix Socket：用 APP_NAME，避免 core_name 带 Core 时变成 MyAppCoreSocket_
+          sed -i "s|FlClashSocket_|${APP_NAME}Socket_|g" "$CONSTANT_FILE"
+
+          echo "已修改以下标识符:"
+          echo "- appName: FlClash -> ${APP_NAME} (ASCII 内部名 / TUN 网卡名)"
+          echo "- appHelperService: FlClashHelperService -> ${APP_NAME}HelperService"
+          echo "- Unix Socket: FlClashSocket_ -> ${APP_NAME}Socket_"
+
+          echo "验证修改结果..."
+          echo "修改后的关键内容:"
+          grep -E "(const appName|const appHelperService|Socket_)" "$CONSTANT_FILE" || echo "未找到相关内容"
+
+          if grep -q "const appName = '$APP_NAME'" "$CONSTANT_FILE" \
+            && grep -q "const appHelperService = '${APP_NAME}HelperService'" "$CONSTANT_FILE" \
+            && grep -q "${APP_NAME}Socket_" "$CONSTANT_FILE"; then
+            echo "✓ constant.dart 修改成功"
+            rm -f "${CONSTANT_FILE}.backup"
+          else
+            echo "✗ constant.dart 修改失败，恢复原文件"
+            mv "${CONSTANT_FILE}.backup" "$CONSTANT_FILE"
+            exit 1
+          fi
+        else
+          echo "警告: 找不到 constant.dart 文件"
+        fi
+
+        chmod +x scripts/apply_helper_isolation.sh
+        ./scripts/apply_helper_isolation.sh "$APP_NAME"
+        if [[ "$APP_NAME" != "FlClash" ]]; then
+          if grep -q "const helperPort = 47890;" "$CONSTANT_FILE" \
+            || grep -q "/run/flclash/helper.sock" "$CONSTANT_FILE" \
+            || grep -q 'SOCKET_PATH: &str = "/run/flclash/helper.sock"' services/helper/src/service/linux.rs; then
+            echo "✗ Helper 隔离失败：仍残留原版 flclash 路径或端口"
+            exit 1
+          fi
+        fi
+        echo "✓ Helper 隔离完成"
+        grep -E "helperPort|helperSocketPath|helperProtocolVersionHeader" "$CONSTANT_FILE" || true
+      shell: bash
+    - name: 修改 build_config.yaml 核心名称
+      env:
+        DISPLAY_NAME: ${{ env.NB_DISPLAY_NAME }}
+      run: |
+        exec >"$RUNNER_TEMP/step.log" 2>&1
+        CORE_NAME="${NB_CORE_NAME}"
+        if [[ "$CORE_NAME" == *"Core" ]]; then
+          APP_NAME="${CORE_NAME%Core}"
+        else
+          APP_NAME="$CORE_NAME"
+        fi
+        python3 scripts/configure_desktop_core.py "$APP_NAME"
+        sed -i -e "s|/FlClashCore\"|/${APP_NAME}Core\"|g" \
+               -e "s|/FlClashHelperService\"|/${APP_NAME}HelperService\"|g" linux/CMakeLists.txt
+        grep -Fq "/${APP_NAME}Core\"" linux/CMakeLists.txt
+        grep -Fq "/${APP_NAME}HelperService\"" linux/CMakeLists.txt
+      shell: bash
+    - name: 修改核心路径和锁文件引用
+      run: |
+        exec >"$RUNNER_TEMP/step.log" 2>&1
+        CORE_NAME="${NB_CORE_NAME}"
+
+        if [[ "$CORE_NAME" == *"Core" ]]; then
+          APP_NAME="${CORE_NAME%Core}"
+        else
+          APP_NAME="$CORE_NAME"
+        fi
+
+        FINAL_CORE_NAME="${APP_NAME}Core"
+        LOCK_FILE_NAME="${APP_NAME}"
+
+        PATH_FILE="lib/common/path.dart"
+
+        if [ -f "$PATH_FILE" ]; then
+          cp "$PATH_FILE" "${PATH_FILE}.backup"
+
+          echo "修改核心路径引用和锁文件名称..."
+          echo "应用名称: ${APP_NAME}"
+          echo "核心名称: ${FINAL_CORE_NAME}"
+          echo "锁文件名称: ${LOCK_FILE_NAME}.lock"
+
+          echo "修改前的文件内容:"
+          grep -E "(FlClashCore|FlClash\.lock|\$appName\.lock)" "$PATH_FILE" || echo "未找到相关内容"
+
+          sed -i "s|'FlClashCore\$executableExtension'|'${FINAL_CORE_NAME}\$executableExtension'|g" "$PATH_FILE"
+          sed -i "s|'\$appName\.lock'|'${LOCK_FILE_NAME}.lock'|g" "$PATH_FILE"
+          sed -i "s|'FlClash\.lock'|'${LOCK_FILE_NAME}.lock'|g" "$PATH_FILE"
+
+          echo "已更新核心路径引用为 ${FINAL_CORE_NAME}"
+          echo "已更新锁文件名称引用为 ${LOCK_FILE_NAME}.lock"
+
+          echo "修改后的文件内容:"
+          grep -E "(${FINAL_CORE_NAME}|${LOCK_FILE_NAME}\.lock)" "$PATH_FILE" || echo "未找到相关内容"
+
+          if grep -q "${FINAL_CORE_NAME}" "$PATH_FILE" && grep -q "'${LOCK_FILE_NAME}\.lock'" "$PATH_FILE"; then
+            echo "✓ 核心路径和锁文件名修改成功"
+            rm -f "${PATH_FILE}.backup"
+          else
+            echo "✗ 修改失败，恢复备份"
+            mv "${PATH_FILE}.backup" "$PATH_FILE"
+            exit 1
+          fi
+        else
+          echo "警告: 找不到 path.dart 文件: $PATH_FILE"
+        fi
+      shell: bash
+    - name: 修改 Linux 原生窗口标题
+      env:
+        DISPLAY_NAME: ${{ env.NB_DISPLAY_NAME }}
+      run: |
+        exec >"$RUNNER_TEMP/step.log" 2>&1
+        MAIN_CC_FILE="linux/runner/my_application.cc"
+        if [ -f "$MAIN_CC_FILE" ]; then
+          sed -i "s/gtk_window_set_title(window, \"FlClash\")/gtk_window_set_title(window, \"$DISPLAY_NAME\")/" $MAIN_CC_FILE
+          sed -i "s/gtk_header_bar_set_title(header_bar, \"FlClash\")/gtk_header_bar_set_title(header_bar, \"$DISPLAY_NAME\")/" $MAIN_CC_FILE
+          echo "✅ 已修改Linux原生窗口标题（支持中文UTF-8）"
+          echo "   标题: $DISPLAY_NAME"
+        fi
+
+        echo ""
+        echo "=========================================="
+        echo "  Linux中文显示名称配置完成"
+        echo "  所有用户可见的文本都将显示: $DISPLAY_NAME"
+        echo "=========================================="
+      shell: bash
+    - name: 🔍 验证Linux中文配置
+      run: |
+        exec >"$RUNNER_TEMP/step.log" 2>&1
+        echo "=========================================="
+        echo "  验证Linux中文显示名称配置"
+        echo "=========================================="
+
+        DISPLAY_NAME="${NB_DISPLAY_NAME}"
+        DISPLAY_NAME_YAML="$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1], ensure_ascii=False))' "$DISPLAY_NAME")"
+        APP_ID="${NB_APP_ID}"
+        ALL_PASSED=true
+
+        echo "检查配置文件..."
+
+        if [ -f "linux/packaging/deb/make_config.yaml" ]; then
+          if grep -Fq "display_name: $DISPLAY_NAME_YAML" "linux/packaging/deb/make_config.yaml"; then
+            echo "✅ DEB display_name 配置正确"
+          else
+            echo "❌ DEB display_name 配置错误"
+            ALL_PASSED=false
+          fi
+          CORE_NAME="${NB_CORE_NAME}"
+          if [[ "$CORE_NAME" == *"Core" ]]; then
+            APP_NAME="${CORE_NAME%Core}"
+          else
+            APP_NAME="$CORE_NAME"
+          fi
+          DEB_PACKAGE_NAME="$(printf '%s' "$APP_NAME" | tr 'A-Z_' 'a-z-')"
+          if grep -Fqx "package_name: '$DEB_PACKAGE_NAME'" "linux/packaging/deb/make_config.yaml"; then
+            echo "✅ DEB package_name 配置正确"
+          else
+            echo "❌ DEB package_name 配置错误"
+            ALL_PASSED=false
+          fi
+        fi
+
+        if [ -f "linux/runner/my_application.cc" ]; then
+          if grep -Fq "\"$DISPLAY_NAME\"" "linux/runner/my_application.cc"; then
+            echo "✅ GTK窗口标题配置正确（支持中文）"
+          else
+            echo "❌ GTK窗口标题配置错误"
+            echo "   当前内容:"
+            grep "gtk_window_set_title\|gtk_header_bar_set_title" "linux/runner/my_application.cc"
+            ALL_PASSED=false
+          fi
+        fi
+
+        if [ -f "linux/CMakeLists.txt" ]; then
+          if grep -q "BINARY_NAME \"$APP_NAME\"" "linux/CMakeLists.txt"; then
+            echo "✅ 二进制文件名配置正确"
+          else
+            echo "❌ 二进制文件名配置错误"
+            ALL_PASSED=false
+          fi
+        fi
+
+        echo ""
+        echo "关键配置预览:"
+        echo "  APP_ID: $APP_ID"
+        echo "  DISPLAY_NAME: $DISPLAY_NAME"
+
+        if [ "$ALL_PASSED" = true ]; then
+          echo ""
+          echo "✅✅✅ Linux中文配置验证通过！"
+          echo "用户将看到: $DISPLAY_NAME"
+          echo "包名和文件名: $APP_ID"
+          echo "=========================================="
+        else
+          echo ""
+          echo "❌❌❌ Linux配置验证失败！"
+          echo "=========================================="
+          exit 1
+        fi
+      shell: bash
+    - name: 获取 Flutter 依赖
+      run: |
+        exec >"$RUNNER_TEMP/step.log" 2>&1
+        flutter --version
+        flutter pub get
+      shell: bash
+    - name: 构建Linux应用
+      run: |
+        exec >"$RUNNER_TEMP/step.log" 2>&1
+        export GITHUB_EVENT_NAME=workflow_dispatch GITHUB_EVENT_PATH="$RUNNER_TEMP/task.json"
+        df -h .
+        dart tool/package.dart linux --arch amd64 --env stable
+      shell: bash
+    - name: 校验 Concord 与 Linux 安装包
+      shell: bash
+      env:
+        CORE_NAME: ${{ env.NB_CORE_NAME }}
+        EXPECTED_CONCORD_PRODUCT: ${{ env.NB_DISPLAY_NAME }}
+      run: |
+        exec >"$RUNNER_TEMP/step.log" 2>&1
+        python3 scripts/verify_concord_desktop.py linux amd64 "${CORE_NAME%Core}"
+    - name: 释放已完成打包的 Rust 编译目录
+      run: |
+        exec >"$RUNNER_TEMP/step.log" 2>&1
+        df -h .
+        rm -rf -- concord/target services/helper/target
+        df -h .
+      shell: bash

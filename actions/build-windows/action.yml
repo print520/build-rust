@@ -1,0 +1,621 @@
+name: build-windows
+description: Build pipeline for build-windows
+runs:
+  using: composite
+  steps:
+    - name: 检查 Runner 架构
+      shell: pwsh
+      run: |
+        & {
+          if ($env:WINDOWS_ARCH -eq 'arm64') {
+            if ($env:RUNNER_ARCH -ne 'ARM64') { throw 'Expected a Windows ARM64 runner' }
+          }
+        } *> "$env:RUNNER_TEMP/step.log"
+    - name: 校验打包平台输入边界
+      env:
+        PLATFORM: windows
+        PLATFORM_TASK_ID: ${{ env.NB_PLATFORM_TASK_ID }}
+        APP_ID: ${{ env.NB_APP_ID }}
+        DISPLAY_NAME: ${{ env.NB_DISPLAY_NAME }}
+        VERSION: ${{ env.NB_VERSION }}
+        IDENTIFIER: ${{ env.NB_IDENTIFIER }}
+        ICON_URL: ${{ env.NB_ICON_URL }}
+      run: |
+        exec >"$RUNNER_TEMP/step.log" 2>&1
+        python3 scripts/validate_platform_build.py
+      shell: bash
+    - name: 校验构建输入
+      env:
+        PLATFORM: windows
+        APP_ID: ${{ env.NB_APP_ID }}
+        DISPLAY_NAME: ${{ env.NB_DISPLAY_NAME }}
+        VERSION: ${{ env.NB_VERSION }}
+        IDENTIFIER: ${{ env.NB_IDENTIFIER }}
+      run: |
+        exec >"$RUNNER_TEMP/step.log" 2>&1
+        bash scripts/validate_build_inputs.sh
+      shell: bash
+    - name: 准备 Concord 编译环境
+      shell: bash
+      run: |
+        exec >"$RUNNER_TEMP/step.log" 2>&1
+        git config --global core.longpaths true
+        if [[ "$WINDOWS_ARCH" == arm64 ]]; then exit 0; fi
+        choco install nasm --no-progress -y
+        echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+        echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
+    - name: 设置 Rust 环境（提前设置）
+      run: |
+        & {
+          $cargoPath = Join-Path $env:USERPROFILE ".cargo\bin"
+          # GITHUB_PATH 只影响后续 step；当前会话必须立刻改 PATH
+          if (Test-Path $cargoPath) {
+            $env:PATH = "$cargoPath;$env:PATH"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $cargoPath
+
+          if ($env:WINDOWS_ARCH -eq 'arm64') {
+            Invoke-WebRequest -Uri "https://win.rustup.rs/aarch64" -OutFile rustup-init.exe
+            .\rustup-init.exe -y --default-toolchain stable --default-host aarch64-pc-windows-msvc
+            if ($LASTEXITCODE -ne 0) { throw 'ARM64 rustup installation failed' }
+            $env:PATH = "$cargoPath;$env:PATH"
+            if (-not (rustc -vV | Select-String '^host: aarch64-pc-windows-msvc$')) { throw 'Expected native ARM64 Rust' }
+            $name = "llvm-mingw-$env:LLVM_MINGW_VERSION-ucrt-aarch64"
+            $zip = "$env:RUNNER_TEMP\$name.zip"
+            Invoke-WebRequest -Uri "https://github.com/mstorsjo/llvm-mingw/releases/download/$env:LLVM_MINGW_VERSION/$name.zip" -OutFile $zip
+            if ((Get-FileHash -Algorithm SHA256 $zip).Hash -ne $env:LLVM_MINGW_SHA256) { throw "$name.zip SHA256 mismatch" }
+            tar -xf $zip -C $env:RUNNER_TEMP
+            Add-Content $env:GITHUB_PATH "$env:RUNNER_TEMP\$name\bin"
+            Add-Content $env:GITHUB_PATH 'C:\Program Files\LLVM\bin'
+            Add-Content $env:GITHUB_ENV 'LIBCLANG_PATH=C:\Program Files\LLVM\bin'
+            exit $LASTEXITCODE
+          }
+          if (Get-Command rustc -ErrorAction SilentlyContinue) {
+            Write-Host "Rust already available:"
+            rustc --version
+            cargo --version
+            exit 0
+          }
+
+          Write-Host "Installing Rust via rustup..."
+          Invoke-WebRequest -Uri "https://win.rustup.rs/x86_64" -OutFile rustup-init.exe
+          .\rustup-init.exe -y --default-toolchain stable
+          $env:PATH = "$cargoPath;$env:PATH"
+          if (-not (Get-Command rustc -ErrorAction SilentlyContinue)) {
+            Write-Error "rustc not found after install. PATH=$env:PATH"
+            exit 1
+          }
+          rustc --version
+          cargo --version
+        } *> "$env:RUNNER_TEMP/step.log"
+      shell: pwsh
+    - name: 设置 Concord 工具链
+      uses: ./.pipeline/actions/setup-concord
+      with:
+        rust-targets: ${{ env.WINDOWS_TARGET }}
+    - name: 获取应用图标
+      env:
+        ICON_URL: ${{ env.NB_ICON_URL }}
+      run: |
+        exec >"$RUNNER_TEMP/step.log" 2>&1
+        bash scripts/fetch_icon.sh temp_icons/app_icon.png
+      shell: bash
+    - name: 修改显示名称和版本
+      run: |
+        & {
+          $displayName = "$env:NB_DISPLAY_NAME"
+          $app_id = "$env:NB_APP_ID"
+          $identifier = "$env:NB_IDENTIFIER"
+
+          $config = "windows/packaging/exe/make_config.yaml"
+          $content = Get-Content $config -Raw
+          $fields = @{
+            display_name = $displayName
+            app_name = $app_id
+            executable_name = "${app_id}.exe"
+            app_id = $identifier
+            create_desktop_icon = $true
+          }
+          foreach ($key in $fields.Keys) {
+            $pattern = "(?m)^${key}:[^\r\n]*"
+            if ([regex]::Matches($content, $pattern).Count -ne 1) { throw "Invalid Inno field $key" }
+            $value = ConvertTo-Json -InputObject $fields[$key] -Compress
+            $content = $content -replace $pattern, "${key}: $value"
+          }
+          Set-Content $config $content -NoNewline -Encoding UTF8
+
+          # 修改 CMakeLists.txt - 使用精确替换避免意外替换
+          $cmake_file = "windows/CMakeLists.txt"
+          if (Test-Path $cmake_file) {
+            $content = Get-Content $cmake_file -Raw
+
+            # 精确替换关键位置，避免全局替换
+            $content = $content.Replace('project(FlClash LANGUAGES CXX)', "project($app_id LANGUAGES CXX)")
+            $content = $content.Replace('set(BINARY_NAME "FlClash")', "set(BINARY_NAME `"$app_id`")")
+            $content = $content.Replace('FlClashCore.exe', "${app_id}Core.exe")
+            $content = $content.Replace('FlClashHelperService.exe', "${app_id}HelperService.exe")
+            $content = $content.Replace('Get-Process -Name FlClashHelperService ', "Get-Process -Name ${app_id}HelperService ")
+            $content = $content -replace '\$\{CLASH_DIR\}/FlClashCore\.exe', "`${CLASH_DIR}/${app_id}Core.exe"
+            $content = $content -replace '\$\{CLASH_DIR\}/FlClashHelperService\.exe', "`${CLASH_DIR}/${app_id}HelperService.exe"
+
+            $content | Set-Content $cmake_file -Force -Encoding UTF8
+
+            Write-Host "已精确修改 CMakeLists.txt 中的关键引用" -ForegroundColor Green
+
+            Write-Host "`n验证替换结果:" -ForegroundColor Yellow
+            Get-Content $cmake_file | Select-String -Pattern "project\(|BINARY_NAME|Core\.exe|HelperService\.exe" | ForEach-Object { Write-Host "  $_" -ForegroundColor Cyan }
+
+            $verify = Get-Content $cmake_file -Raw
+            if ($app_id -cne 'FlClash' -and $verify -cmatch "FlClashCore\.exe|FlClashHelperService\.exe") {
+              Write-Host "  ❌ CMakeLists.txt 中仍有未替换的文件名引用" -ForegroundColor Red
+              Get-Content $cmake_file | Select-String -Pattern "FlClash.*\.exe" | ForEach-Object { Write-Host "    残留: $_" -ForegroundColor Yellow }
+              $hasError = $true
+            }
+          } else {
+            Write-Host "警告: 找不到 $cmake_file 文件" -ForegroundColor Red
+          }
+        } *> "$env:RUNNER_TEMP/step.log"
+      shell: pwsh
+    - name: 修改版本号
+      run: |
+        & {
+          $version = "$env:NB_VERSION"
+          $buildNumber = Get-Date -Format "yyyyMMddHH"
+          (Get-Content pubspec.yaml) -replace "version: [0-9]+\.[0-9]+\.[0-9]+(\+[0-9]+)?", "version: $version+$buildNumber" | Set-Content pubspec.yaml
+
+          Write-Host "已修改版本号为: $version+$buildNumber" -ForegroundColor Green
+          Get-Content pubspec.yaml | Select-String -Pattern "version:"
+        } *> "$env:RUNNER_TEMP/step.log"
+      shell: pwsh
+    - name: 替换图标 - Windows
+      run: |
+        & {
+          $py = $null
+          foreach ($c in @("python", "python3", "py")) {
+            if (Get-Command $c -ErrorAction SilentlyContinue) {
+              if ($c -eq "py") {
+                $py = "py -3"
+              } else {
+                $py = $c
+              }
+              break
+            }
+          }
+          if (-not $py) {
+            Write-Error "Python not found. Ensure python is on PATH."
+            exit 1
+          }
+          Write-Host "Using Python: $py"
+          Invoke-Expression "$py -m pip install --upgrade pip pillow"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Invoke-Expression "$py scripts/generate_desktop_icons.py --platform windows --icon temp_icons/app_icon.png --project-root ."
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Invoke-Expression "$py scripts/generate_desktop_icons.py --verify-windows-ico windows/runner/resources/app_icon.ico"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "已生成多尺寸 Windows 图标（任务栏/托盘/安装包）" -ForegroundColor Green
+          Get-ChildItem -Path "assets/images" -Filter "icon*" | ForEach-Object { Write-Host "  $($_.Name)" }
+          Get-ChildItem -Path "assets/images/tray/windows" -Filter "status_*.ico" | ForEach-Object { Write-Host "  $($_.FullName)" }
+        } *> "$env:RUNNER_TEMP/step.log"
+      shell: pwsh
+    - name: 替换所有FlClash相关字符串（改进版）
+      run: |
+        & {
+          $app_id = "$env:NB_APP_ID"
+          if ($app_id -ceq 'FlClash') { return }
+          $hasError = $false
+
+          $windowsRsFile = "services/helper/src/service/windows.rs"
+          if (Test-Path $windowsRsFile) {
+            $content = Get-Content $windowsRsFile -Raw
+
+            $serviceNamePattern = 'const SERVICE_NAME: &str = "FlClashHelperService";'
+            $serviceNameReplacement = "const SERVICE_NAME: &str = `"${app_id}HelperService`";"
+            $content = $content -replace [regex]::Escape($serviceNamePattern), $serviceNameReplacement
+
+            $content | Set-Content $windowsRsFile -Force -Encoding UTF8
+            Write-Host "已替换 windows.rs 中的服务名称为: ${app_id}HelperService"
+          }
+
+          #     Dart helperPortKey 读的是 Services\$appHelperService\Runtime；两边必须同名。
+          $peerRsFile = "services/helper/src/service/peer.rs"
+          if (Test-Path $peerRsFile) {
+            $content = Get-Content $peerRsFile -Raw
+            $oldPortKey = 'const PORT_KEY: &str = r"SYSTEM\CurrentControlSet\Services\FlClashHelperService\Runtime";'
+            $newPortKey = "const PORT_KEY: &str = r`"SYSTEM\CurrentControlSet\Services\${app_id}HelperService\Runtime`";"
+            if ($content.Contains($oldPortKey)) {
+              $content = $content.Replace($oldPortKey, $newPortKey)
+              $content | Set-Content $peerRsFile -Force -Encoding UTF8
+              Write-Host "  ✅ peer.rs PORT_KEY -> Services\${app_id}HelperService\Runtime" -ForegroundColor Green
+            } elseif ($content -match [regex]::Escape("Services\${app_id}HelperService\Runtime")) {
+              Write-Host "  ✅ peer.rs PORT_KEY 已是 ${app_id}HelperService" -ForegroundColor Green
+            } else {
+              Write-Host "  ❌ peer.rs PORT_KEY 替换失败（仍指向 FlClash 或未知键）" -ForegroundColor Red
+              $hasError = $true
+            }
+          } else {
+            Write-Host "  ❌ 找不到 $peerRsFile" -ForegroundColor Red
+            $hasError = $true
+          }
+
+          # 1b. hub.rs 管道前缀（须与 constant.dart windowsPipeName / Core argv 一致）
+          # build.rs 的 FlClashCore.exe 默认值不需改：编译时由 CORE_NAME 环境变量注入（build_config.yaml）
+          $hubRsFile = "services/helper/src/service/hub.rs"
+          if (Test-Path $hubRsFile) {
+            $content = Get-Content $hubRsFile -Raw
+            $content = $content.Replace('FlClashCore_', "${app_id}Core_")
+            $content = $content.Replace('FlClashHelperService.exe', "${app_id}HelperService.exe")
+            $content | Set-Content $hubRsFile -Force -Encoding UTF8
+            $verifyHub = Get-Content $hubRsFile -Raw
+            if ($verifyHub -match 'pipe\\FlClashCore_|FlClashHelperService\.exe') {
+              Write-Host "  ❌ hub.rs 管道/Helper 名替换失败" -ForegroundColor Red
+              $hasError = $true
+            } else {
+              Write-Host "  ✅ hub.rs CORE_PIPE_PREFIX -> \\.\pipe\${app_id}Core_" -ForegroundColor Green
+            }
+          } else {
+            Write-Host "  ❌ 找不到 $hubRsFile" -ForegroundColor Red
+            $hasError = $true
+          }
+
+          $constantDartFile = "lib/common/constant.dart"
+          if (Test-Path $constantDartFile) {
+            $content = Get-Content $constantDartFile -Raw
+
+            # 按顺序替换（先替换长的，避免部分匹配）
+            $content = $content.Replace("const appHelperService = 'FlClashHelperService';", "const appHelperService = '${app_id}HelperService';")
+            $content = $content.Replace("const appName = 'FlClash';", "const appName = '$app_id';")
+            $content = $content.Replace("FlClashSocket_", "${app_id}Socket_")
+            # Windows 命名管道前缀（须与 Core argv / hub.rs CORE_PIPE_PREFIX / desktop lifecycle 一致）
+            $content = $content.Replace("FlClashCore_", "${app_id}Core_")
+            $content = $content.Replace("'FlClashMainIsolate'", "'${app_id}MainIsolate'")
+            $content = $content.Replace("'FlClashServiceIsolate'", "'${app_id}ServiceIsolate'")
+
+            $content | Set-Content $constantDartFile -Force -Encoding UTF8
+
+            $verify = Get-Content $constantDartFile -Raw
+            $verifyFailed = $false
+
+            if ($verify -match "const appName = 'FlClash';") {
+              Write-Host "  ❌ appName 替换失败" -ForegroundColor Red
+              $hasError = $true
+              $verifyFailed = $true
+            }
+            if ($verify -match "const appHelperService = 'FlClashHelperService';") {
+              Write-Host "  ❌ appHelperService 替换失败" -ForegroundColor Red
+              $hasError = $true
+              $verifyFailed = $true
+            }
+            if ($verify -match "FlClashSocket_") {
+              Write-Host "  ❌ unixSocketPath 替换失败" -ForegroundColor Red
+              $hasError = $true
+              $verifyFailed = $true
+            }
+            if ($verify -match "pipe\\FlClashCore_") {
+              Write-Host "  ❌ windowsPipeName 替换失败" -ForegroundColor Red
+              $hasError = $true
+              $verifyFailed = $true
+            }
+            if ($verify -match "'FlClashMainIsolate'") {
+              Write-Host "  ❌ mainIsolate 替换失败" -ForegroundColor Red
+              $hasError = $true
+              $verifyFailed = $true
+            }
+            if ($verify -match "'FlClashServiceIsolate'") {
+              Write-Host "  ❌ serviceIsolate 替换失败" -ForegroundColor Red
+              $hasError = $true
+              $verifyFailed = $true
+            }
+
+            if (-not $verifyFailed) {
+              Write-Host "  ✅ constant.dart 所有常量替换成功" -ForegroundColor Green
+              Get-Content $constantDartFile | Select-String -Pattern "const appName|const appHelperService|Socket_|Core_|windowsPipeName|Isolate" | ForEach-Object { Write-Host "    $_" -ForegroundColor Cyan }
+            }
+          } else {
+            Write-Host "  ❌ 找不到 $constantDartFile 文件" -ForegroundColor Red
+            $hasError = $true
+          }
+
+          $pathDartFile = "lib/common/path.dart"
+          if (Test-Path $pathDartFile) {
+            $content = Get-Content $pathDartFile -Raw
+
+            $content = $content -replace "'FlClashCore\$executableExtension'", "'${app_id}Core`$executableExtension'"
+            $content = $content.Replace("'FlClashCore`$executableExtension'", "'${app_id}Core`$executableExtension'")
+            $content = $content -replace "join\(executableDirPath,\s*'FlClashCore\`$executableExtension'\)", "join(executableDirPath, '${app_id}Core`$executableExtension')"
+
+            $content | Set-Content $pathDartFile -Force -Encoding UTF8
+
+            $verify = Get-Content $pathDartFile -Raw
+            if ($verify -match "FlClashCore") {
+              Write-Host "  ❌ path.dart 中 corePath 替换失败 - 发现残留 FlClashCore" -ForegroundColor Red
+              Write-Host "     这会导致应用无法找到核心文件！" -ForegroundColor Red
+              $hasError = $true
+            } else {
+              Write-Host "  ✅ path.dart 所有路径替换成功" -ForegroundColor Green
+              Get-Content $pathDartFile | Select-String -Pattern "corePath|lockFilePath" | ForEach-Object { Write-Host "    $_" -ForegroundColor Cyan }
+            }
+          } else {
+            Write-Host "  ❌ 找不到 $pathDartFile 文件" -ForegroundColor Red
+            $hasError = $true
+          }
+
+          # 5. Helper 端口 / 协议头隔离（Dart + Rust，避免与原版 FlClash 抢 47890）
+          Write-Host "`n隔离 Helper 端口与协议头..." -ForegroundColor Yellow
+          bash scripts/apply_helper_isolation.sh $app_id
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "  ❌ apply_helper_isolation.sh 失败" -ForegroundColor Red
+            $hasError = $true
+          } else {
+            $helperPortLine = Get-Content "lib/common/constant.dart" | Select-String "const helperPort"
+            Write-Host "  ✅ $helperPortLine" -ForegroundColor Green
+            if ($app_id -ne 'FlClash') {
+              if (Select-String -Path "lib/common/constant.dart" -Pattern "const helperPort = 47890;" -Quiet) {
+                Write-Host "  ❌ helperPort 仍为原版 47890" -ForegroundColor Red
+                $hasError = $true
+              }
+              if (Select-String -Path "services/helper/src/service/hub.rs" -Pattern "LISTEN_PORT: u16 = 47890" -Quiet) {
+                Write-Host "  ❌ hub.rs LISTEN_PORT 仍为原版 47890" -ForegroundColor Red
+                $hasError = $true
+              }
+            }
+          }
+
+          if ($hasError) {
+            Write-Host "`n❌❌❌ 替换过程中发现错误，构建失败！" -ForegroundColor Red
+            Write-Host "请检查上述错误信息" -ForegroundColor Red
+            exit 1
+          } else {
+            Write-Host "`n✅✅✅ 所有FlClash相关字符串替换完成并验证通过！" -ForegroundColor Green
+          }
+        } *> "$env:RUNNER_TEMP/step.log"
+      shell: pwsh
+    - name: 设置应用和登录页显示名称
+      env:
+        DISPLAY_NAME: ${{ env.NB_DISPLAY_NAME }}
+      run: |
+        exec >"$RUNNER_TEMP/step.log" 2>&1
+        bash scripts/replace_auth_brand_name.sh "$DISPLAY_NAME"
+      shell: bash
+    - name: 修改 Windows 原生窗口标题
+      env:
+        DISPLAY_NAME: ${{ env.NB_DISPLAY_NAME }}
+      run: |
+        & {
+          $displayName = $env:DISPLAY_NAME
+          $mainCppFile = "windows/runner/main.cpp"
+          if (Test-Path $mainCppFile) {
+            $containsChinese = $displayName -match '[\u4e00-\u9fff]'
+
+            if ($containsChinese) {
+              $unicodeTitle = ""
+              foreach ($char in $displayName.ToCharArray()) {
+                # 如果是ASCII字符，保持原样
+                if ([int][char]$char -lt 128) {
+                  $unicodeTitle += $char
+                } else {
+                  $unicodeTitle += "\u" + ([int][char]$char).ToString("X4")
+                }
+              }
+              $content = Get-Content $mainCppFile -Raw
+              $content = $content -replace 'window\.Create\(L"FlClash"', "window.Create(L`"$unicodeTitle`""
+              $content | Set-Content $mainCppFile -Force -Encoding UTF8
+              Write-Host "已修改Windows原生窗口标题 (使用Unicode转义序列): $unicodeTitle" -ForegroundColor Green
+            } else {
+              $content = Get-Content $mainCppFile -Raw
+              $content = $content -replace 'window\.Create\(L"FlClash"', "window.Create(L`"$displayName`""
+              $content | Set-Content $mainCppFile -Force -Encoding UTF8
+              Write-Host "已修改Windows原生窗口标题: $displayName" -ForegroundColor Green
+            }
+          }
+        } *> "$env:RUNNER_TEMP/step.log"
+      shell: pwsh
+    - name: 修改Runner.rc中的产品名称
+      run: |
+        & {
+          $displayName = "$env:NB_DISPLAY_NAME"
+          $app_id = "$env:NB_APP_ID"
+
+          $rcFile = "windows/runner/Runner.rc"
+          if (Test-Path $rcFile) {
+            (Get-Content $rcFile) -replace 'VALUE "CompanyName", ".*"', "VALUE `"CompanyName`", `"$app_id`"" | Set-Content $rcFile
+            (Get-Content $rcFile) -replace 'VALUE "ProductName", ".*"', "VALUE `"ProductName`", `"$app_id`"" | Set-Content $rcFile
+            (Get-Content $rcFile) -replace 'VALUE "FileDescription", ".*"', "VALUE `"FileDescription`", `"$displayName`"" | Set-Content $rcFile
+            (Get-Content $rcFile) -replace 'VALUE "InternalName", ".*"', "VALUE `"InternalName`", `"$displayName`"" | Set-Content $rcFile
+            (Get-Content $rcFile) -replace 'VALUE "OriginalFilename", ".*"', "VALUE `"OriginalFilename`", `"$app_id.exe`"" | Set-Content $rcFile
+            Write-Host "已修改 $rcFile 中的产品名称为 $app_id (内部标识符)，文件描述为 $displayName (显示名称)"
+            Write-Host "CompanyName 已设置为: $app_id" -ForegroundColor Green
+          }
+        } *> "$env:RUNNER_TEMP/step.log"
+      shell: pwsh
+    - name: 校验 inno_setup 安装脚本模板变量
+      run: |
+        & {
+          $app_id = "$env:NB_APP_ID"
+          $issFile = "windows/packaging/exe/inno_setup.iss"
+          if (-not (Test-Path $issFile)) { exit 1 }
+          $content = Get-Content $issFile -Raw
+          $required = @(
+            '{{EXECUTABLE_NAME}}',
+            '{{APP_NAME}}Core.exe',
+            '{{APP_NAME}}HelperService'
+          )
+          $missing = @()
+          foreach ($token in $required) {
+            if ($content -notmatch [regex]::Escape($token)) { $missing += $token }
+          }
+          if ($missing.Count -gt 0) {
+            Write-Host "❌ inno_setup.iss 缺少模板变量: $($missing -join ', ')" -ForegroundColor Red
+            exit 1
+          }
+          if ($content -match "Processes\s*:=\s*\['FlClash") {
+            Write-Host "❌ KillProcesses 仍硬编码 FlClash，自定义构建将无法结束旧进程" -ForegroundColor Red
+            exit 1
+          }
+          Write-Host "✅ inno_setup.iss 使用模板变量，安装时将结束: ${app_id}.exe / ${app_id}Core.exe / ${app_id}HelperService.exe" -ForegroundColor Green
+        } *> "$env:RUNNER_TEMP/step.log"
+      shell: pwsh
+    - name: 修改 build_config.yaml 核心与 Helper 名称
+      env:
+        DISPLAY_NAME: ${{ env.NB_DISPLAY_NAME }}
+      run: |
+        & {
+          $app_id = "$env:NB_APP_ID"
+          python scripts/configure_desktop_core.py $app_id
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        } *> "$env:RUNNER_TEMP/step.log"
+      shell: pwsh
+    - name: 🔍 最终验证所有关键替换
+      run: |
+        & {
+          Write-Host "========================================" -ForegroundColor Cyan
+          Write-Host "   最终验证：确保退出时能正确清理进程" -ForegroundColor Cyan
+          Write-Host "========================================" -ForegroundColor Cyan
+
+          $app_id = "$env:NB_APP_ID"
+          if ($app_id -ceq 'FlClash') { return }
+          $allPassed = $true
+
+          $checks = @(
+            @{
+              File = "lib/common/constant.dart"
+              Pattern = "FlClashHelperService|const appName = 'FlClash';|pipe\\FlClashCore_"
+              Name = "常量定义（含 Windows IPC 管道前缀）"
+            },
+            @{
+              File = "lib/common/path.dart"
+              Pattern = "FlClashCore|'FlClash\.lock'"
+              Name = "路径配置"
+            },
+            @{
+              File = "services/helper/src/service/windows.rs"
+              Pattern = 'SERVICE_NAME.*FlClashHelperService'
+              Name = "Windows服务名"
+            },
+            @{
+              File = "services/helper/src/service/peer.rs"
+              Pattern = 'Services\\FlClashHelperService\\Runtime'
+              Name = "Windows Helper 端口注册表键"
+            },
+            @{
+              File = "services/helper/src/service/hub.rs"
+              Pattern = 'pipe\\FlClashCore_|FlClashHelperService\.exe|LISTEN_PORT: u16 = 47890|x-flclash-helper-protocol'
+              Name = "Helper hub 管道/端口/协议头"
+            },
+            @{
+              File = "lib/common/constant.dart"
+              Pattern = "const helperPort = 47890;|/run/flclash/helper.sock|x-flclash-helper-protocol"
+              Name = "Helper 端口与 socket"
+            },
+            @{
+              File = "windows/CMakeLists.txt"
+              Pattern = "FlClashCore\.exe|FlClashHelperService\.exe"
+              Name = "CMakeLists.txt 文件名引用"
+            },
+            @{
+              File = "windows/packaging/exe/inno_setup.iss"
+              Pattern = "'FlClash\.exe'|'FlClashCore\.exe'|'FlClashHelperService'|Processes\s*:=\s*\['FlClash"
+              Name = "安装脚本硬编码进程名（应使用 {{EXECUTABLE_NAME}}/{{APP_NAME}} 模板）"
+            },
+            @{
+              File = "windows/CMakeLists.txt"
+              Pattern = "FlClashCore\.exe|FlClashHelperService\.exe"
+              Name = "CMakeLists.txt 文件名引用"
+            },
+            @{
+              File = "lib/common/path.dart"
+              Pattern = "FlClashCore|'FlClash\.lock'"
+              Name = "path.dart 路径配置"
+            }
+          )
+
+          foreach ($check in $checks) {
+            if (Test-Path $check.File) {
+              $lines = Get-Content $check.File
+              $matchedLines = @()
+
+              $isInnoSetupFile = $check.File -match "inno_setup\.iss"
+
+              for ($i = 0; $i -lt $lines.Count; $i++) {
+                $line = $lines[$i]
+                $trimmedLine = $line.Trim()
+
+                if ($isInnoSetupFile -and $trimmedLine -match '^\s*//') {
+                  continue
+                }
+
+                if ($line -match $check.Pattern) {
+                  $matchedLines += [PSCustomObject]@{ LineNumber = $i + 1; Line = $trimmedLine }
+                }
+              }
+
+              if ($matchedLines.Count -gt 0) {
+                Write-Host "❌ $($check.Name) ($($check.File)): 发现未替换的FlClash引用" -ForegroundColor Red
+                foreach ($matched in $matchedLines) {
+                  Write-Host "   行 $($matched.LineNumber): $($matched.Line)" -ForegroundColor Yellow
+                }
+                $allPassed = $false
+              } else {
+                Write-Host "✅ $($check.Name) ($($check.File)): 验证通过" -ForegroundColor Green
+              }
+            } else {
+              Write-Host "⚠️  $($check.Name) ($($check.File)): 文件不存在" -ForegroundColor Yellow
+            }
+          }
+
+          Write-Host "`n关键配置验证:" -ForegroundColor Cyan
+          Write-Host "  应用ID: $app_id" -ForegroundColor White
+
+          if (Test-Path "lib/common/constant.dart") {
+            $appNameLine = Get-Content "lib/common/constant.dart" | Select-String "const appName"
+            $helperLine = Get-Content "lib/common/constant.dart" | Select-String "const appHelperService"
+            Write-Host "  AppName: $appNameLine" -ForegroundColor White
+            Write-Host "  HelperService: $helperLine" -ForegroundColor White
+          }
+
+          if (Test-Path "lib/common/path.dart") {
+            $corePathLine = Get-Content "lib/common/path.dart" | Select-String "corePath" -Context 0,2
+            Write-Host "  CorePath配置:" -ForegroundColor White
+            $corePathLine | ForEach-Object { Write-Host "    $_" -ForegroundColor Gray }
+          }
+
+          Write-Host "`n========================================" -ForegroundColor Cyan
+          if ($allPassed) {
+            Write-Host "✅✅✅ 所有验证通过！退出流程将正确清理所有进程" -ForegroundColor Green
+            Write-Host "========================================" -ForegroundColor Cyan
+          } else {
+            Write-Host "❌❌❌ 验证失败！请修复上述问题" -ForegroundColor Red
+            Write-Host "========================================" -ForegroundColor Cyan
+            exit 1
+          }
+        } *> "$env:RUNNER_TEMP/step.log"
+      shell: pwsh
+    - name: 设置 Flutter 环境
+      uses: subosito/flutter-action@v2
+      with:
+        channel: master
+        flutter-version: ${{ env.FLUTTER_VERSION }}
+        cache: false
+    - name: 获取 Flutter 依赖
+      run: |
+        & {
+          flutter --version
+          flutter pub get
+        } *> "$env:RUNNER_TEMP/step.log"
+      shell: pwsh
+    - name: 执行构建脚本
+      run: |
+        & {
+          $env:GITHUB_EVENT_NAME = 'workflow_dispatch'
+          $env:GITHUB_EVENT_PATH = "$env:RUNNER_TEMP/task.json"
+          dart tool/package.dart windows --arch $env:WINDOWS_ARCH --env stable
+        } *> "$env:RUNNER_TEMP/step.log"
+      shell: pwsh
+    - name: 校验 Concord 与 Windows 安装包
+      shell: pwsh
+      env:
+        APP_ID: ${{ env.NB_APP_ID }}
+        EXPECTED_CONCORD_PRODUCT: ${{ env.NB_DISPLAY_NAME }}
+      run: |
+        & {
+          python scripts/verify_concord_desktop.py windows $env:WINDOWS_ARCH $env:APP_ID
+        } *> "$env:RUNNER_TEMP/step.log"

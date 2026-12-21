@@ -1,0 +1,74 @@
+name: build-ios
+description: Build pipeline for build-ios
+runs:
+  using: composite
+  steps:
+    - name: 校验输入
+      run: |
+        exec >"$RUNNER_TEMP/step.log" 2>&1
+        python3 scripts/validate_platform_build.py
+        bash scripts/validate_build_inputs.sh
+      shell: bash
+    - name: 选择 Xcode
+      shell: bash
+      run: |
+        exec >"$RUNNER_TEMP/step.log" 2>&1
+        developer_dir=/Applications/Xcode_27.2.app/Contents/Developer
+        if [[ ! -d "$developer_dir" ]]; then
+          developer_dir="$(xcode-select -p)"
+        fi
+        export DEVELOPER_DIR="$developer_dir"
+        version="$(xcodebuild -version)"
+        if [[ ! "$version" =~ ^Xcode[[:space:]]+([0-9]+)\.([0-9]+) ]] ||
+            (( BASH_REMATCH[1] < 27 || (BASH_REMATCH[1] == 27 && BASH_REMATCH[2] < 2) )); then
+          echo "::error::iOS 构建要求 Xcode 27.2 或更新版本"
+          exit 1
+        fi
+        printf 'DEVELOPER_DIR=%s\n' "$developer_dir" >> "$GITHUB_ENV"
+    - uses: subosito/flutter-action@v2
+      with:
+        flutter-version: ${{ env.FLUTTER_VERSION }}
+        channel: stable
+        cache: false
+    - name: 检查构建工具
+      run: |
+        exec >"$RUNNER_TEMP/step.log" 2>&1
+        xcodebuild -version
+        xcrun --sdk iphoneos --show-sdk-version
+        pod --version
+        rustup show active-toolchain
+      working-directory: plugins/rust_api/rust
+      shell: bash
+    - name: 安装 Concord 的 iOS Rust 目标
+      uses: ./.pipeline/actions/setup-concord
+      with:
+        rust-targets: aarch64-apple-ios,aarch64-apple-ios-sim
+        setup-go: 'false'
+    - name: 应用产品构建配置
+      env:
+        IOS_TEAM_ID: ''
+      run: |
+        exec >"$RUNNER_TEMP/step.log" 2>&1
+        python3 -m venv "$RUNNER_TEMP/ios-branding"
+        "$RUNNER_TEMP/ios-branding/bin/pip" install Pillow
+        bash scripts/fetch_icon.sh "$RUNNER_TEMP/app-icon"
+        "$RUNNER_TEMP/ios-branding/bin/python" scripts/apply_ios_branding.py "$RUNNER_TEMP/app-icon"
+        bash scripts/replace_auth_brand_name.sh "$DISPLAY_NAME"
+      shell: bash
+    - name: 构建并验证 IPA
+      run: |
+        exec >"$RUNNER_TEMP/step.log" 2>&1
+        export GITHUB_EVENT_NAME=workflow_dispatch GITHUB_EVENT_PATH="$RUNNER_TEMP/task.json"
+        flutter pub get
+        dart tool/package.dart ios --env stable
+        mode=unsigned
+        ipa="dist/FlClash-ios-arm64-$mode.ipa"
+        python3 scripts/verify_ios_ipa.py "$ipa" "$mode" --require-concord \
+          --bundle-id "com.$APP_ID" --display-name "$DISPLAY_NAME" --version "$VERSION"
+        output="dist/$APP_ID-$VERSION-ios-arm64-$mode.ipa"
+        mv "$ipa" "$output"
+        (cd dist && shasum -a 256 "${output#dist/}" > "${output#dist/}.sha256")
+        core="dist/$APP_ID-$VERSION-concord-ios.xcframework.zip"
+        ditto -c -k --keepParent build/concord-runtime/ios/Concord.xcframework "$core"
+        (cd dist && shasum -a 256 "${core#dist/}" > "${core#dist/}.sha256")
+      shell: bash
