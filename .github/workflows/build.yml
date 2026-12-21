@@ -47,7 +47,6 @@ jobs:
               with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
                   print('release=true', file=output)
                   print('sign=' + str(job['platform'] == 'android').lower(), file=output)
-                  print('publish=' + str(job.get('publish') is True).lower(), file=output)
           def git(*args, auth=False):
               env = os.environ.copy()
               if auth:
@@ -85,12 +84,6 @@ jobs:
           KEY_ALIAS: ${{ steps.prepare.outputs.sign == 'true' && secrets.KEY_ALIAS || '' }}
           STORE_PASSWORD: ${{ steps.prepare.outputs.sign == 'true' && secrets.STORE_PASSWORD || '' }}
           KEY_PASSWORD: ${{ steps.prepare.outputs.sign == 'true' && secrets.KEY_PASSWORD || '' }}
-          CF_API_TOKEN: ${{ steps.prepare.outputs.publish == 'true' && secrets.CF_API_TOKEN || '' }}
-          CF_ACCOUNT_ID: ${{ steps.prepare.outputs.publish == 'true' && secrets.CF_ACCOUNT_ID || '' }}
-          CF_R2_BUCKET_NAME: ${{ steps.prepare.outputs.publish == 'true' && secrets.CF_R2_BUCKET_NAME || '' }}
-          CF_R2_PUBLIC_URL: ${{ steps.prepare.outputs.publish == 'true' && secrets.CF_R2_PUBLIC_URL || '' }}
-          TELEGRAM_BOT_TOKEN: ${{ steps.prepare.outputs.publish == 'true' && secrets.TELEGRAM_BOT_TOKEN || '' }}
-          TELEGRAM_CHAT_ID: ${{ steps.prepare.outputs.publish == 'true' && secrets.TELEGRAM_CHAT_ID || '' }}
         run: python scripts/runner/release.py > "$RUNNER_TEMP/step.log" 2>&1
       - name: Package
         if: steps.prepare.outputs.release != 'true'
