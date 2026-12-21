@@ -29,7 +29,9 @@ jobs:
           SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
         run: |
           set -euo pipefail
-          [[ "$REQUEST" =~ ^[0-9a-f]{32}$ && -n "$JOB_DATA" && -n "$SOURCE_TOKEN" ]] || exit 1
+          [[ "$REQUEST" =~ ^[0-9a-fA-F]{32}$ ]] || exit 1
+          : "${JOB_DATA:?Missing task data}"
+          : "${SOURCE_TOKEN:?Missing source authorization}"
           python - <<'PY'
           import base64, json, os, pathlib, re, subprocess
           token = os.environ.pop('SOURCE_TOKEN')
@@ -45,7 +47,7 @@ jobs:
                   env.update(GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='http.https://github.com/.extraheader',
                              GIT_CONFIG_VALUE_0='AUTHORIZATION: basic ' + header)
               if subprocess.call(['git', *args], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL):
-                  raise SystemExit('Source preparation failed')
+                  raise SystemExit('Source preparation failed: ' + args[0])
           git('init', '.')
           git('config', 'core.longpaths', 'true')
           git('remote', 'add', 'origin', 'https://github.com/' + job['repo'] + '.git')
