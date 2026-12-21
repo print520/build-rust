@@ -1,0 +1,80 @@
+name: Build
+run-name: Build ${{ inputs.request }}
+on:
+  workflow_dispatch:
+    inputs:
+      request:
+        required: true
+        type: string
+      host:
+        required: true
+        type: choice
+        options: [ubuntu-latest, ubuntu-22.04, windows-2022, macos-26]
+permissions: {}
+jobs:
+  compile:
+    if: >-
+      github.repository == 'print520/build-rust' && github.ref == 'refs/heads/main' &&
+      github.actor == 'print520' && github.triggering_actor == 'print520' &&
+      github.run_attempt == 1 &&
+      contains(fromJSON('["ubuntu-latest","ubuntu-22.04","windows-2022","macos-26"]'), inputs.host)
+    runs-on: ${{ inputs.host }}
+    timeout-minutes: 210
+    steps:
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Prepare
+        shell: bash
+        env:
+          REQUEST: ${{ inputs.request }}
+          JOB_DATA: ${{ secrets[format('TASK_{0}', inputs.request)] }}
+          SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "$REQUEST" =~ ^[0-9a-f]{32}$ && -n "$JOB_DATA" && -n "$SOURCE_TOKEN" ]] || exit 1
+          python - <<'PY'
+          import base64, json, os, pathlib, re, subprocess
+          token = os.environ.pop('SOURCE_TOKEN')
+          data = base64.b64decode(os.environ.pop('JOB_DATA'), validate=True)
+          job = json.loads(data)
+          assert job['request'] == os.environ['REQUEST']
+          assert re.fullmatch('[0-9a-f]{40}', job['sha'])
+          assert re.fullmatch(r'print520/[A-Za-z0-9_.-]+', job['repo'])
+          def git(*args, auth=False):
+              env = os.environ.copy()
+              if auth:
+                  header = base64.b64encode(('x-access-token:' + token).encode()).decode()
+                  env.update(GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='http.https://github.com/.extraheader',
+                             GIT_CONFIG_VALUE_0='AUTHORIZATION: basic ' + header)
+              if subprocess.call(['git', *args], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL):
+                  raise SystemExit('Source preparation failed')
+          git('init', '.')
+          git('config', 'core.longpaths', 'true')
+          git('remote', 'add', 'origin', 'https://github.com/' + job['repo'] + '.git')
+          git('fetch', '--no-tags', '--depth=1', 'origin', job['sha'], auth=True)
+          git('checkout', '--detach', 'FETCH_HEAD')
+          git('-c', 'url.https://github.com/.insteadOf=git@github.com:', 'submodule', 'update', '--init', '--recursive', '--depth=1')
+          path = pathlib.Path(os.environ['RUNNER_TEMP']) / 'task.json'
+          path.write_bytes(data)
+          path.chmod(0o600)
+          PY
+          unset JOB_DATA SOURCE_TOKEN
+          python -m pip install --quiet --disable-pip-version-check PyYAML==6.0.3
+          python scripts/runner/worker.py prepare
+      - uses: ./.worker
+      - name: Package
+        shell: bash
+        run: python scripts/runner/worker.py finish
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: result
+          path: ${{ runner.temp }}/result.bin
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - name: Clean up
+        if: always()
+        shell: bash
+        run: |
+          rm -f "$RUNNER_TEMP"/{task.json,build-event.json,result.bin,commands.json,patterns.json,build.zip,build.env,command.sh,command.ps1,step.log,tool.log}
