@@ -1,13 +1,14 @@
-name: 自动编译（请从私库一键构建提交）
+name: 自动编译（由控制台调度）
 run-name: Build ${{ github.run_number }}
 on:
   workflow_dispatch:
     inputs:
       request:
-        description: 由私库自动填写，请勿粘贴应用配置
+        description: 由控制台自动填写，请勿粘贴应用配置
         required: true
         type: string
-permissions: {}
+permissions:
+  actions: read
 jobs:
   compile:
     if: >-
@@ -22,6 +23,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Prepare
+        id: prepare
         shell: bash
         env:
           REQUEST: ${{ fromJSON(inputs.request).id }}
@@ -39,7 +41,13 @@ jobs:
           job = json.loads(data)
           assert job['request'] == os.environ['REQUEST']
           assert re.fullmatch('[0-9a-f]{40}', job['sha'])
-          assert re.fullmatch(r'print520/[A-Za-z0-9_.-]+', job['repo'])
+          assert job['repo'] == 'print520/NetAPP'
+          release = job['job'] == 'release'
+          if release:
+              with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+                  print('release=true', file=output)
+                  print('sign=' + str(job['platform'] == 'android').lower(), file=output)
+                  print('publish=' + str(job.get('publish') is True).lower(), file=output)
           def git(*args, auth=False):
               env = os.environ.copy()
               if auth:
@@ -51,18 +59,41 @@ jobs:
           git('init', '.')
           git('config', 'core.longpaths', 'true')
           git('remote', 'add', 'origin', 'https://github.com/' + job['repo'] + '.git')
-          git('fetch', '--no-tags', '--depth=1', 'origin', job['sha'], auth=True)
-          git('checkout', '--detach', 'FETCH_HEAD')
-          git('-c', 'url.https://github.com/.insteadOf=git@github.com:', 'submodule', 'update', '--init', '--recursive', '--depth=1')
+          if release:
+              git('fetch', '--no-tags', '--depth=128', 'origin', 'refs/heads/rustcord', auth=True)
+              git('merge-base', '--is-ancestor', job['sha'], 'FETCH_HEAD')
+          else:
+              git('fetch', '--no-tags', '--depth=1', 'origin', job['sha'], auth=True)
+          git('checkout', '--detach', job['sha'])
+          if not release:
+              git('-c', 'url.https://github.com/.insteadOf=git@github.com:', 'submodule', 'update', '--init', '--recursive', '--depth=1')
           path = pathlib.Path(os.environ['RUNNER_TEMP']) / 'task.json'
           path.write_bytes(data)
           path.chmod(0o600)
           PY
           unset JOB_DATA SOURCE_TOKEN
           python -m pip install --quiet --disable-pip-version-check PyYAML==6.0.3
-          python scripts/runner/worker.py prepare
+          if ! grep -q '^release=true' "$GITHUB_OUTPUT"; then python scripts/runner/worker.py prepare; fi
       - uses: ./.worker
+        if: steps.prepare.outputs.release != 'true'
+      - name: Release
+        if: steps.prepare.outputs.release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEYSTORE: ${{ steps.prepare.outputs.sign == 'true' && secrets.KEYSTORE || '' }}
+          KEY_ALIAS: ${{ steps.prepare.outputs.sign == 'true' && secrets.KEY_ALIAS || '' }}
+          STORE_PASSWORD: ${{ steps.prepare.outputs.sign == 'true' && secrets.STORE_PASSWORD || '' }}
+          KEY_PASSWORD: ${{ steps.prepare.outputs.sign == 'true' && secrets.KEY_PASSWORD || '' }}
+          CF_API_TOKEN: ${{ steps.prepare.outputs.publish == 'true' && secrets.CF_API_TOKEN || '' }}
+          CF_ACCOUNT_ID: ${{ steps.prepare.outputs.publish == 'true' && secrets.CF_ACCOUNT_ID || '' }}
+          CF_R2_BUCKET_NAME: ${{ steps.prepare.outputs.publish == 'true' && secrets.CF_R2_BUCKET_NAME || '' }}
+          CF_R2_PUBLIC_URL: ${{ steps.prepare.outputs.publish == 'true' && secrets.CF_R2_PUBLIC_URL || '' }}
+          TELEGRAM_BOT_TOKEN: ${{ steps.prepare.outputs.publish == 'true' && secrets.TELEGRAM_BOT_TOKEN || '' }}
+          TELEGRAM_CHAT_ID: ${{ steps.prepare.outputs.publish == 'true' && secrets.TELEGRAM_CHAT_ID || '' }}
+        run: python scripts/runner/release.py > "$RUNNER_TEMP/step.log" 2>&1
       - name: Package
+        if: steps.prepare.outputs.release != 'true'
         shell: bash
         run: python scripts/runner/worker.py finish
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
