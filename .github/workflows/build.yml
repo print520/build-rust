@@ -1,12 +1,8 @@
 name: 自动编译（由控制台调度）
-run-name: Build ${{ github.run_number }}
+run-name: NetBuild-${{ github.event.client_payload.id }}
 on:
-  workflow_dispatch:
-    inputs:
-      request:
-        description: 由控制台自动填写，请勿粘贴应用配置
-        required: true
-        type: string
+  repository_dispatch:
+    types: [netbuild]
 permissions:
   actions: read
 jobs:
@@ -15,8 +11,8 @@ jobs:
       github.repository == 'print520/build-rust' && github.ref == 'refs/heads/main' &&
       github.actor == 'print520' && github.triggering_actor == 'print520' &&
       github.run_attempt == 1 &&
-      contains(fromJSON('["ubuntu-latest","ubuntu-22.04","windows-2022","windows-11-arm","macos-26"]'), fromJSON(inputs.request).host)
-    runs-on: ${{ fromJSON(inputs.request).host }}
+      contains(fromJSON('["ubuntu-latest","ubuntu-22.04","windows-2022","windows-11-arm","macos-26"]'), github.event.client_payload.host)
+    runs-on: ${{ github.event.client_payload.host }}
     timeout-minutes: 210
     steps:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -26,8 +22,8 @@ jobs:
         id: prepare
         shell: bash
         env:
-          REQUEST: ${{ fromJSON(inputs.request).id }}
-          JOB_DATA: ${{ secrets[format('TASK_{0}', fromJSON(inputs.request).id)] }}
+          REQUEST: ${{ github.event.client_payload.id }}
+          JOB_DATA: ${{ secrets[format('TASK_{0}', github.event.client_payload.id)] }}
           SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
         run: |
           set -euo pipefail
