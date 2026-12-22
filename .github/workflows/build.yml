@@ -28,7 +28,7 @@ jobs:
           set -euo pipefail
           jq -er '
             .client_payload as $p |
-            {"build-linux":"ubuntu-22.04","build-ios":"macos-26","build-macos":"macos-26",
+            {"build-linux":"ubuntu-22.04","build-linux-arm64":"ubuntu-24.04-arm","build-ios":"macos-26","build-macos":"macos-26",
              "build-windows-amd64":"windows-2022","build-windows-arm64":"windows-11-arm"} as $hosts |
             ($p.tasks | keys) as $keys |
             ["android-tests","build-android","release"] as $apk |
@@ -79,13 +79,13 @@ jobs:
           target=$(jq -er '[.job, .platform, (.arch // "amd64")] | join(":")' < "$task" | tr -d '\r')
           case "$target:$HOST" in
             probe:android:amd64:ubuntu-latest|android-tests:android:amd64:ubuntu-latest|build-android:android:amd64:ubuntu-latest) ;;
-            build-linux:linux:amd64:ubuntu-22.04|build-macos:macos:amd64:macos-26|build-ios:ios:amd64:macos-26) ;;
+            build-linux:linux:amd64:ubuntu-22.04|build-linux:linux:arm64:ubuntu-24.04-arm|build-macos:macos:amd64:macos-26|build-ios:ios:amd64:macos-26) ;;
             build-windows:windows:arm64:windows-11-arm|build-windows:windows:amd64:windows-2022) ;;
             release:android:amd64:ubuntu-latest|release:windows:amd64:ubuntu-latest|release:linux:amd64:ubuntu-latest|release:macos:amd64:ubuntu-latest) ;;
             *) echo "::error::Task and runner do not match"; exit 1 ;;
           esac
           if [[ "$TARGET" != legacy ]]; then
-            actual=$(jq -er 'if .job=="build-windows" then .job+"-"+.arch else .job end' "$task" | tr -d '\r')
+            actual=$(jq -er 'if .job=="build-windows" or (.job=="build-linux" and .arch=="arm64") then .job+"-"+.arch else .job end' "$task" | tr -d '\r')
             [[ "$actual" == "$TARGET" ]] || exit 1
           fi
           export GIT_TERMINAL_PROMPT=0
@@ -132,6 +132,10 @@ jobs:
           esac
 
           echo "job=$job" >> "$GITHUB_OUTPUT"
+          if [[ "$platform" == linux ]]; then
+            arch=$(jq -er '.arch // "amd64"' < "$task")
+            echo "LINUX_ARCH=$arch" >> "$GITHUB_ENV"
+          fi
           if [[ "$platform" == windows ]]; then
             arch=$(jq -er '.arch // "amd64"' < "$task" | tr -d '\r')
             case "$arch" in
@@ -1169,7 +1173,12 @@ jobs:
           case "$TARGET_JOB" in
             android-tests) RUST_TARGETS=aarch64-linux-android; SETUP_RUST=false ;;
             build-android) RUST_TARGETS=aarch64-linux-android,armv7-linux-androideabi ;;
-            build-linux) RUST_TARGETS=x86_64-unknown-linux-gnu ;;
+            build-linux)
+              case "$LINUX_ARCH:$(uname -m)" in
+                amd64:x86_64) RUST_TARGETS=x86_64-unknown-linux-gnu ;;
+                arm64:aarch64) RUST_TARGETS=aarch64-unknown-linux-gnu ;;
+                *) exit 1 ;;
+              esac ;;
             build-windows) RUST_TARGETS="$WINDOWS_TARGET" ;;
             build-macos) RUST_TARGETS=aarch64-apple-darwin,x86_64-apple-darwin ;;
             build-ios) RUST_TARGETS=aarch64-apple-ios,aarch64-apple-ios-sim; SETUP_GO=false ;;
@@ -1454,7 +1463,7 @@ jobs:
       - name: 设置 Flutter 环境
         uses: subosito/flutter-action@v2
         with:
-          channel: stable
+          channel: ${{ env.LINUX_ARCH == 'arm64' && 'master' || 'stable' }}
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: false
         if: steps.task.outputs.job == 'build-linux'
@@ -1695,7 +1704,7 @@ jobs:
           exec >"$RUNNER_TEMP/step.log" 2>&1
           export GITHUB_EVENT_NAME=workflow_dispatch GITHUB_EVENT_PATH="$RUNNER_TEMP/task.json"
           df -h .
-          dart tool/package.dart linux --arch amd64 --env stable
+          dart tool/package.dart linux --arch "$LINUX_ARCH" --env stable
         shell: bash
         if: steps.task.outputs.job == 'build-linux'
       - name: 校验 Concord 与 Linux 安装包
@@ -1705,7 +1714,7 @@ jobs:
           EXPECTED_CONCORD_PRODUCT: ${{ env.NB_DISPLAY_NAME }}
         run: |
           exec >"$RUNNER_TEMP/step.log" 2>&1
-          python3 scripts/verify_concord_desktop.py linux amd64 "${CORE_NAME%Core}"
+          python3 scripts/verify_concord_desktop.py linux "$LINUX_ARCH" "${CORE_NAME%Core}"
         if: steps.task.outputs.job == 'build-linux'
       - name: 释放已完成打包的 Rust 编译目录
         run: |
@@ -2506,7 +2515,7 @@ jobs:
     steps: *pipeline
 
   legacy:
-    if: github.repository == 'print520/build-rust' && github.ref == 'refs/heads/main' && github.actor == 'print520' && github.triggering_actor == 'print520' && github.run_attempt == 1 && github.event.action == 'netbuild' && contains(fromJSON('["ubuntu-latest","ubuntu-22.04","windows-2022","windows-11-arm","macos-26"]'), github.event.client_payload.host)
+    if: github.repository == 'print520/build-rust' && github.ref == 'refs/heads/main' && github.actor == 'print520' && github.triggering_actor == 'print520' && github.run_attempt == 1 && github.event.action == 'netbuild' && contains(fromJSON('["ubuntu-latest","ubuntu-22.04","ubuntu-24.04-arm","windows-2022","windows-11-arm","macos-26"]'), github.event.client_payload.host)
     runs-on: ${{ github.event.client_payload.host }}
     timeout-minutes: 210
     env:
