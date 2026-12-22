@@ -1264,10 +1264,14 @@ jobs:
           du -sh "$HOME/.gradle" "$HOME/.cargo" "$HOME/.pub-cache" "$ANDROID_HOME" "$FLUTTER_ROOT" 2>/dev/null || true
         if: steps.task.outputs.job == 'android-tests'
       - name: Check Android Gradle distribution
-        if: steps.task.outputs.job == 'android-tests' || steps.task.outputs.job == 'build-android'
+        if: steps.task.outputs.job == 'android-tests'
         working-directory: android
         shell: bash
-        run: |
+        run: &check_android_gradle |
+          if [[ ! -x ./gradlew || ! -s gradle/wrapper/gradle-wrapper.jar ]]; then
+            echo "::error::Android Gradle wrapper files missing after setup"
+            exit 1
+          fi
           log="$RUNNER_TEMP/step.log"
           for attempt in 1 2 3; do
             if ./gradlew --version >"$log" 2>&1; then exit 0; fi
@@ -1397,6 +1401,11 @@ jobs:
           cp -R "$wrapper/." .
           chmod +x gradlew
         if: steps.task.outputs.job == 'build-android'
+      - name: Check Android release Gradle distribution
+        if: steps.task.outputs.job == 'build-android'
+        working-directory: android
+        shell: bash
+        run: *check_android_gradle
       - name: 检查 Android 编译前可用空间
         shell: bash
         run: |
