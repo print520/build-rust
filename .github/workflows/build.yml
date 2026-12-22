@@ -4,20 +4,57 @@ on:
   repository_dispatch:
     types:
       - netbuild
+      - netbuild-batch
 permissions:
   contents: read
   actions: read
+env:
+  FLUTTER_VERSION: 3.50.3
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+  LLVM_MINGW_VERSION: '20261104'
+  LLVM_MINGW_SHA256: 7d7f8387a8706639b0b47a629d6e23f8b3ef9acce67e9832b8cd4c5bb2816eab
 jobs:
+  plan:
+    if: github.repository == 'print520/build-rust' && github.ref == 'refs/heads/main' && github.actor == 'print520' && github.triggering_actor == 'print520' && github.run_attempt == 1 && github.event.action == 'netbuild-batch'
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      android: ${{ steps.plan.outputs.android }}
+    steps:
+      - id: plan
+        name: Validate selected platforms
+        shell: bash
+        run: |
+          set -euo pipefail
+          jq -er '
+            .client_payload as $p |
+            {"build-linux":"ubuntu-22.04","build-ios":"macos-26","build-macos":"macos-26",
+             "build-windows-amd64":"windows-2022","build-windows-arm64":"windows-11-arm"} as $hosts |
+            ($p.tasks | keys) as $keys |
+            ["android-tests","build-android","release"] as $apk |
+            ($keys - ($hosts | keys)) as $android |
+            select(($p.id | test("^[A-F0-9]{32}$")) and ($keys | length > 0) and
+              ($android == [] or $android == $apk) and
+              ($p.tasks | all(.[]; type == "string" and test("^[A-F0-9]{32}$")))) |
+            [$keys[] as $k | select($hosts[$k]) | {target:$k,host:$hosts[$k],request:$p.tasks[$k]}] as $matrix |
+            "matrix=\($matrix|tojson)", "android=\($android == $apk)"
+          ' "$GITHUB_EVENT_PATH" >> "$GITHUB_OUTPUT"
+
   compile:
-    if: github.repository == 'print520/build-rust' && github.ref == 'refs/heads/main' && github.actor == 'print520' && github.triggering_actor == 'print520' && github.run_attempt == 1 && contains(fromJSON('["ubuntu-latest","ubuntu-22.04","windows-2022","windows-11-arm","macos-26"]'), github.event.client_payload.host)
-    runs-on: ${{ github.event.client_payload.host }}
+    name: ${{ matrix.target }}
+    needs: plan
+    if: needs.plan.outputs.matrix != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.host }}
     timeout-minutes: 210
     env:
-      FLUTTER_VERSION: 3.50.3
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
-      LLVM_MINGW_VERSION: '20261104'
-      LLVM_MINGW_SHA256: 7d7f8387a8706639b0b47a629d6e23f8b3ef9acce67e9832b8cd4c5bb2816eab
-    steps:
+      HOST: ${{ matrix.host }}
+      REQUEST: ${{ matrix.request }}
+      TARGET: ${{ matrix.target }}
+    steps: &pipeline
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: '3.12'
@@ -25,9 +62,7 @@ jobs:
         id: prepare
         shell: bash
         env:
-          HOST: ${{ github.event.client_payload.host }}
-          REQUEST: ${{ github.event.client_payload.id }}
-          JOB_DATA: ${{ secrets[format('TASK_{0}', github.event.client_payload.id)] }}
+          JOB_DATA: ${{ secrets[format('TASK_{0}', env.REQUEST)] }}
           SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
         run: |
           set -euo pipefail
@@ -49,6 +84,10 @@ jobs:
             release:android:amd64:ubuntu-latest|release:windows:amd64:ubuntu-latest|release:linux:amd64:ubuntu-latest|release:macos:amd64:ubuntu-latest) ;;
             *) echo "::error::Task and runner do not match"; exit 1 ;;
           esac
+          if [[ "$TARGET" != legacy ]]; then
+            actual=$(jq -er 'if .job=="build-windows" then .job+"-"+.arch else .job end' "$task" | tr -d '\r')
+            [[ "$actual" == "$TARGET" ]] || exit 1
+          fi
           export GIT_TERMINAL_PROMPT=0
           auth=$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 | tr -d '\r\n')
           unset SOURCE_TOKEN
@@ -1384,15 +1423,17 @@ jobs:
           python3 scripts/prepare_android_apks.py --app-id "$APP_ID" --version "$VERSION"
         shell: bash
         if: steps.task.outputs.job == 'build-android'
-      - name: 验证最终 APK 签名并生成 SHA-256 清单
+      - name: 验证编译临时签名并生成 SHA-256 清单
         shell: bash
         run: |
           log="$RUNNER_TEMP/step.log"
           if ! bash scripts/verify_android_release.sh "com.${NB_APP_ID}" >"$log" 2>&1; then
             if grep -qF 'unexpected application ID' "$log"; then
               echo "::error::APK application ID mismatch"
+            elif grep -qF 'Expected exactly one APK signing certificate' "$log"; then
+              echo "::error::Cannot extract a single temporary APK signing certificate"
             elif grep -qF '实际签名与本次导出的公钥证书不一致' "$log"; then
-              echo "::error::APK certificate mismatch"
+              echo "::error::Temporary APK certificate mismatch before release signing"
             elif grep -qF 'Missing Android SDK build tool' "$log"; then
               echo "::error::Android SDK build tool missing"
             else
@@ -2338,10 +2379,11 @@ jobs:
           def recover(sources, destination, env, token):
               destination.mkdir()
               for source in sources:
-                  run = str(int(source['id']))
+                  run = str(int(source['id'] or os.environ['GITHUB_RUN_ID']))
+                  artifact = 'result' if source['id'] else 'result-build-android'
                   with tempfile.TemporaryDirectory(dir=TEMP) as tmp:
                       subprocess.run(['gh', 'run', 'download', run, '-R', 'print520/build-rust',
-                                      '-n', 'result', '-D', tmp], env=dict(env, GH_TOKEN=token), check=True)
+                                      '-n', artifact, '-D', tmp], env=dict(env, GH_TOKEN=token), check=True)
                       archive = Path(tmp) / 'build.zip'
                       subprocess.run(['node', 'scripts/runner/seal.cjs', 'open', Path(tmp) / 'result.bin', archive],
                                      env=dict(env, RESULT_KEY=source['key']), check=True)
@@ -2418,7 +2460,7 @@ jobs:
           PYTHON
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: result
+          name: ${{ env.TARGET == 'legacy' && 'result' || format('result-{0}', env.TARGET) }}
           path: ${{ runner.temp }}/result.bin
           if-no-files-found: error
           compression-level: 0
@@ -2428,3 +2470,47 @@ jobs:
         shell: bash
         run: |
           rm -f "$RUNNER_TEMP"/{task.json,build-event.json,result.bin,build.zip,step.log,checkout.log,submodule.log}
+
+  android-tests:
+    name: android-tests
+    needs: plan
+    if: needs.plan.outputs.android == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 210
+    env:
+      HOST: ubuntu-latest
+      REQUEST: ${{ github.event.client_payload.tasks['android-tests'] }}
+      TARGET: android-tests
+    steps: *pipeline
+
+  build-android:
+    name: build-android
+    needs: android-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 210
+    env:
+      HOST: ubuntu-latest
+      REQUEST: ${{ github.event.client_payload.tasks['build-android'] }}
+      TARGET: build-android
+    steps: *pipeline
+
+  release:
+    name: release
+    needs: build-android
+    runs-on: ubuntu-latest
+    timeout-minutes: 210
+    env:
+      HOST: ubuntu-latest
+      REQUEST: ${{ github.event.client_payload.tasks['release'] }}
+      TARGET: release
+    steps: *pipeline
+
+  legacy:
+    if: github.repository == 'print520/build-rust' && github.ref == 'refs/heads/main' && github.actor == 'print520' && github.triggering_actor == 'print520' && github.run_attempt == 1 && github.event.action == 'netbuild' && contains(fromJSON('["ubuntu-latest","ubuntu-22.04","windows-2022","windows-11-arm","macos-26"]'), github.event.client_payload.host)
+    runs-on: ${{ github.event.client_payload.host }}
+    timeout-minutes: 210
+    env:
+      HOST: ${{ github.event.client_payload.host }}
+      REQUEST: ${{ github.event.client_payload.id }}
+      TARGET: legacy
+    steps: *pipeline
