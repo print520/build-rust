@@ -1371,8 +1371,6 @@ jobs:
         if: steps.task.outputs.job == 'build-android'
       - name: 执行构建脚本（Gradle 同步构建双架构 Concord 和 JNI）
         env:
-          CARGO_BUILD_JOBS: '1'
-          GRADLE_OPTS: -Dorg.gradle.workers.max=1
           CONCORD_PRODUCT_NAME: ${{ env.NB_DISPLAY_NAME }}
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
           ANDROID_NDK: ${{ steps.ndk.outputs.ndk-path }}
