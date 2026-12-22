@@ -1263,25 +1263,61 @@ jobs:
           df -i . "$RUNNER_TEMP"
           du -sh "$HOME/.gradle" "$HOME/.cargo" "$HOME/.pub-cache" "$ANDROID_HOME" "$FLUTTER_ROOT" 2>/dev/null || true
         if: steps.task.outputs.job == 'android-tests'
+      - name: Check Android Gradle distribution
+        if: steps.task.outputs.job == 'android-tests' || steps.task.outputs.job == 'build-android'
+        working-directory: android
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/step.log"
+          for attempt in 1 2 3; do
+            if ./gradlew --version >"$log" 2>&1; then exit 0; fi
+            if ! grep -Eqi 'timed out|UnknownHostException|Connection reset|HTTP response code: (429|5[0-9]{2})' "$log"; then
+              echo "::error::Gradle wrapper failed before project configuration"
+              exit 1
+            fi
+            if [[ $attempt == 3 ]]; then
+              echo "::error::Gradle distribution download failed after three network attempts"
+              exit 1
+            fi
+            sleep "$((attempt * 5))"
+          done
       - name: Android 原生单元测试
         working-directory: android
         env:
           ANDROID_NDK_HOME: ${{ steps.test_ndk.outputs.ndk-path }}
         shell: bash
         run: |
-          exec >"$RUNNER_TEMP/step.log" 2>&1
-          while sleep 60 >/dev/null 2>&1; do
+          log="$RUNNER_TEMP/step.log"
+          report_failure() {
+            local reason="Gradle configuration or task failure"
+            if grep -Eqi 'No space left on device|ENOSPC' "$log"; then
+              reason="Runner disk full"
+            elif grep -Eqi 'OutOfMemoryError|Java heap space|GC overhead limit' "$log"; then
+              reason="JVM out of memory"
+            elif grep -Fq 'Missing Flutter profile keys' "$log"; then
+              reason="Test profile defines missing"
+            elif grep -Eqi 'There were failing tests|tests completed, [1-9][0-9]* failed' "$log"; then
+              reason="Unit test assertions failed"
+            elif grep -Eqi 'timed out|UnknownHostException|Connection reset|HTTP response code: (429|5[0-9]{2})' "$log"; then
+              reason="Network error during Gradle build"
+            elif grep -Eqi 'Could not resolve|Could not GET|Could not download|Plugin .* was not found' "$log"; then
+              reason="Gradle dependency resolution failed"
+            elif grep -Eqi 'daemon disappeared' "$log"; then
+              reason="Gradle daemon exited unexpectedly"
+            elif grep -Eqi 'Compilation error|compile.*Kotlin FAILED|^e: file:' "$log"; then
+              reason="Compilation failed"
+            fi
+            echo "::error::Android native tests: $reason"
             df -h .
             df -i .
-          done &
-          monitor=$!
-          trap 'kill "$monitor" 2>/dev/null || true; df -h .; df -i .' EXIT
+          }
+          trap 'report_failure' ERR
           profile_password=$(printf %s 'SUBSCRIPTION_PASSWORD=netapp-config-test' | base64)
           profile_legacy=$(printf %s 'LEGACY_XOR_BASE64=AgME' | base64)
           ./gradlew :common:testDebugUnitTest :service:testDebugUnitTest :app:testDebugUnitTest :core:testDebugUnitTest :observer:testDebugUnitTest \
             -Pdart-defines="$profile_password,$profile_legacy" \
             --no-build-cache -Ptarget-platform=android-arm64 \
-            -x :app:compileFlutterBuildDebug -x :app:copyFlutterAssetsDebug
+            -x :app:compileFlutterBuildDebug -x :app:copyFlutterAssetsDebug --console=plain >"$log" 2>&1
         if: steps.task.outputs.job == 'android-tests'
       - name: 设置 Flutter 发布环境
         uses: subosito/flutter-action@v2
