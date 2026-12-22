@@ -609,6 +609,12 @@ runs:
           $env:GITHUB_EVENT_PATH = "$env:RUNNER_TEMP/task.json"
           dart tool/package.dart windows --arch $env:WINDOWS_ARCH --env stable
         } *> "$env:RUNNER_TEMP/step.log"
+        if ($LASTEXITCODE -ne 0) {
+          $code = Select-String -Path "$env:RUNNER_TEMP/step.log" -Pattern '\b(?:MSB|LNK|C|NU|NETSDK)\d{4,5}\b' | Select-Object -First 1
+          if ($code) { Write-Host "::error::Windows packaging failed ($($code.Matches[0].Value))" }
+          else { Write-Host "::error::Windows packaging failed (exit $LASTEXITCODE)" }
+          exit 1
+        }
       shell: pwsh
     - name: 校验 Concord 与 Windows 安装包
       shell: pwsh

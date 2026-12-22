@@ -1,4 +1,4 @@
-name: 自动编译（由控制台调度）
+name: 统一自定义构建（仅自动调度）
 run-name: NetBuild-${{ github.event.client_payload.id }}
 on:
   repository_dispatch:
@@ -31,6 +31,7 @@ jobs:
         id: prepare
         shell: bash
         env:
+          HOST: ${{ github.event.client_payload.host }}
           REQUEST: ${{ github.event.client_payload.id }}
           JOB_DATA: ${{ secrets[format('TASK_{0}', github.event.client_payload.id)] }}
           SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
@@ -46,18 +47,32 @@ jobs:
           jq -e --arg id "$REQUEST" '.request == $id and .repo == "print520/NetAPP"' < "$task" > /dev/null
           sha=$(jq -er '.sha' < "$task" | tr -d '\r')
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          target=$(jq -er '[.job, .platform, (.arch // "amd64")] | join(":")' < "$task" | tr -d '\r')
+          case "$target:$HOST" in
+            probe:android:amd64:ubuntu-latest|android-tests:android:amd64:ubuntu-latest|build-android:android:amd64:ubuntu-latest) ;;
+            build-linux:linux:amd64:ubuntu-22.04|build-macos:macos:amd64:macos-26|build-ios:ios:amd64:macos-26) ;;
+            build-windows:windows:arm64:windows-11-arm|build-windows:windows:amd64:windows-2022) ;;
+            release:android:amd64:ubuntu-latest|release:windows:amd64:ubuntu-latest|release:linux:amd64:ubuntu-latest|release:macos:amd64:ubuntu-latest) ;;
+            *) echo "::error::Task and runner do not match"; exit 1 ;;
+          esac
+          export GIT_TERMINAL_PROMPT=0
           auth=$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 | tr -d '\r\n')
           unset SOURCE_TOKEN
-          exec >"$RUNNER_TEMP/checkout.log" 2>&1
+          exec 3>&2 >"$RUNNER_TEMP/checkout.log" 2>&1
+          stage="Initialize workspace"
+          trap 'echo "::error::$stage failed" >&3' ERR
           git init -q .
           git config core.longpaths true
           git remote add origin https://github.com/print520/NetAPP.git
+          stage="Fetch private rustcord branch with SOURCE_TOKEN"
           GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
             GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
             git fetch --quiet --no-tags --depth=128 origin refs/heads/rustcord
           unset auth
+          stage="Validate source commit in fetched rustcord history"
           git merge-base --is-ancestor "$sha" FETCH_HEAD
           if git cat-file -e "$sha:.pipeline" 2>/dev/null; then exit 1; fi
+          stage="Checkout private commit"
           git checkout --quiet --detach "$sha"
           if jq -e '.job == "release"' < "$task" > /dev/null; then
             echo 'release=true' >> "$GITHUB_OUTPUT"
@@ -65,6 +80,7 @@ jobs:
               echo 'sign=true' >> "$GITHUB_OUTPUT"
             fi
           else
+            stage="Initialize private project submodules"
             git -c url.https://github.com/.insteadOf=git@github.com: submodule update --init --recursive --depth=1 > "$RUNNER_TEMP/submodule.log" 2>&1
           fi
       - name: Validate build inputs

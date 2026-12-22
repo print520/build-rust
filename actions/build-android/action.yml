@@ -382,7 +382,25 @@ runs:
     - name: 验证最终 APK 签名并生成 SHA-256 清单
       shell: bash
       run: |
-        exec >"$RUNNER_TEMP/step.log" 2>&1
-        bash scripts/verify_android_release.sh "com.${NB_APP_ID}"
+        log="$RUNNER_TEMP/step.log"
+        if ! bash scripts/verify_android_release.sh "com.${NB_APP_ID}" >"$log" 2>&1; then
+          if grep -qF 'unexpected application ID' "$log"; then
+            echo "::error::APK application ID mismatch"
+          elif grep -qF '实际签名与本次导出的公钥证书不一致' "$log"; then
+            echo "::error::APK certificate mismatch"
+          elif grep -qF 'Missing Android SDK build tool' "$log"; then
+            echo "::error::Android SDK build tool missing"
+          else
+            tools=$(find "${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' | sort -V | tail -n 1)
+            for apk in dist/*.apk; do
+              "$tools/zipalign" -c -P 16 4 "$apk" >/dev/null 2>&1 || { echo "::error::APK alignment check failed"; exit 1; }
+              "$tools/aapt2" dump packagename "$apk" >/dev/null 2>&1 || { echo "::error::Cannot read APK package"; exit 1; }
+              "$tools/apksigner" verify --verbose --print-certs "$apk" >/dev/null 2>&1 || { echo "::error::APK signature verification failed"; exit 1; }
+            done
+            echo "::error::APK release validation failed"
+          fi
+          exit 1
+        fi
+        exec >"$log" 2>&1
         cp public-cert/android-release.cer public-cert/android-release.pem public-cert/android-fingerprints.txt dist/
         (cd dist && sha256sum -- *.apk > SHA256SUMS)
