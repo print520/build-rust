@@ -26,6 +26,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if jq -e '.client_payload.tasks | has("build-linux") and (has("build-linux-arm64") | not)' "$GITHUB_EVENT_PATH" >/dev/null; then
+            echo "::warning::Linux AMD64 only. Update NetBuild to request both Linux architectures."
+          fi
           jq -er '
             .client_payload as $p |
             {"build-linux":"ubuntu-22.04","build-linux-arm64":"ubuntu-24.04-arm","build-ios":"macos-26","build-macos":"macos-26",
@@ -2297,13 +2300,38 @@ jobs:
             dart tool/package.dart windows --arch $env:WINDOWS_ARCH --env stable
           } *> "$env:RUNNER_TEMP/step.log"
           if ($LASTEXITCODE -ne 0) {
-            $code = Select-String -Path "$env:RUNNER_TEMP/step.log" -Pattern '\b(?:MSB|LNK|C|NU|NETSDK)\d{4,5}\b' | Select-Object -First 1
-            if ($code) { Write-Host "::error::Windows packaging failed ($($code.Matches[0].Value))" }
-            else { Write-Host "::error::Windows packaging failed (exit $LASTEXITCODE)" }
-            exit 1
+            exit $LASTEXITCODE
           }
+        id: windows_package
         shell: pwsh
         if: steps.task.outputs.job == 'build-windows'
+      - name: Classify Windows compiler errors
+        if: failure() && steps.windows_package.outcome == 'failure'
+        shell: bash
+        run: |
+          node - "$RUNNER_TEMP/step.log" <<'NODE'
+          const fs = require('node:fs');
+          const lines = fs.readFileSync(process.argv[2], 'utf8').split(/\r?\n/);
+          const code = /\b(?:MSB|LNK|C|NU|NETSDK)\d{4,5}\b/;
+          const errors = lines.filter(line => code.test(line) && /\berror\b/i.test(line));
+          const reports = new Set();
+          for (const line of errors.length ? errors : lines.filter(line => code.test(line))) {
+            const path = line.replaceAll('\\', '/').toLowerCase();
+            const component = ['flutter_inappwebview_windows', 'connectivity_plus', 'url_launcher_windows',
+              'dynamic_color', 'flutter_wrapper', 'flutter_windows', 'runner/', 'webview2',
+              'boringssl', 'aws-lc', 'windows kits', 'msvc/'].find(name => path.includes(name)) || 'unknown';
+            const file = ['yvals_core.h', 'winnt.h', 'winbase.h', 'util.h', 'variant', 'memory',
+              'type_traits', 'xmemory', 'vector', 'functional', 'atomic', 'string', 'format']
+              .find(name => path.includes('/' + name + '(')) || 'other';
+            const row = path.match(/\((\d{1,7})(?:,\d+)?\)\s*:/)?.[1] || '?';
+            const assertion = line.match(/\bSTL\d{4}\b/)?.[0] ||
+              (path.includes('non-exhaustive visitor') ? 'variant visitor' : 'unspecified');
+            reports.add([line.match(code)[0], component, file, row, assertion].join(' / '));
+            if (reports.size === 4) break;
+          }
+          for (const report of reports) console.log('::error::Windows compiler: ' + report);
+          if (!reports.size) console.log('::error::Windows packaging failed without a recognized compiler diagnostic');
+          NODE
       - name: 校验 Concord 与 Windows 安装包
         shell: pwsh
         env:
